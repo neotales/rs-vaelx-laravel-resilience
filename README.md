@@ -6,7 +6,7 @@ Retry, jittered backoff, circuit breakers, bulkheads, outbound HTTP resilience, 
 
 By [x0craft](https://github.com/x0craft).
 
-<!-- badges added after 0.0.0-alpha.0 publish -->
+[![crates.io](https://img.shields.io/crates/v/vaelx-laravel-resilience.svg)](https://crates.io/crates/vaelx-laravel-resilience) [![docs.rs](https://docs.rs/vaelx-laravel-resilience/badge.svg)](https://docs.rs/vaelx-laravel-resilience) [![CI](https://github.com/neotales/rs-vaelx-laravel-resilience/actions/workflows/ci.yml/badge.svg)](https://github.com/neotales/rs-vaelx-laravel-resilience/actions/workflows/ci.yml)
 
 ## Install
 
