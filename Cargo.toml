@@ -1,0 +1,47 @@
+[package]
+name = "vaelx-laravel-resilience"
+description = "Retry, backoff, circuit-breaker, bulkhead, HTTP resilience, and GCRA throttling for Laravel Rust"
+version = "0.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["x0craft"]
+repository = "https://github.com/neotales/rs-vaelx-laravel-resilience"
+readme = "README.md"
+keywords = ["laravel", "resilience", "retry", "circuit-breaker", "rate-limit"]
+categories = ["asynchronous", "network-programming", "web-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+getrandom = "0.4"
+http = "1"
+laravel-rust = { version = "=0.2.0", default-features = false }
+neotales-resilience = "0.0.0-alpha.2"
+neotales-resilience-http = "0.0.0-alpha.2"
+neotales-retry = "0.0.0-alpha.2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.47", features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+base64 = "0.22"
+vaelx-laravel-dbapi = "0.0.0-alpha.1"
+tokio = { version = "1.47", features = ["io-util", "macros", "net", "rt-multi-thread"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "warn"
+private_intra_doc_links = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
