@@ -1,7 +1,7 @@
 [package]
 name = "vaelx-laravel-resilience"
 description = "Retry, backoff, circuit-breaker, bulkhead, HTTP resilience, and GCRA throttling for Laravel Rust"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -29,7 +29,7 @@ tokio = { version = "1.47", features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
 base64 = "0.22"
-vaelx-laravel-dbapi = "0.0.0-alpha.1"
+vaelx-laravel-dbapi = "0.0.0-alpha.3"
 tokio = { version = "1.47", features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [lints.rust]

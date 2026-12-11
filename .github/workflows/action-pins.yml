@@ -14,10 +14,12 @@ on:
     paths:
       - ".github/workflows/**"
       - ".github/actions/**"
+      - ".github/scripts/**"
   pull_request:
     paths:
       - ".github/workflows/**"
       - ".github/actions/**"
+      - ".github/scripts/**"
   workflow_dispatch:
 
 permissions:
@@ -31,66 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: ./.github/actions/setup-vjs
+
       - name: Check every uses pin
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import pathlib
-          import re
-          import sys
-
-          SHA = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$")
-          USE = re.compile(r"^\s*(?:-\s+)?uses:\s*(.+?)\s*$")
-
-          root = pathlib.Path(".github")
-          files = sorted(
-              p for p in root.rglob("*")
-              if p.is_file() and p.suffix in (".yml", ".yaml")
-          )
-          if not files:
-              print("::error::no workflow or action files found under .github")
-              sys.exit(1)
-
-          errors = []
-          pins = 0
-          for path in files:
-              for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                  match = USE.match(line)
-                  if not match:
-                      continue
-                  raw = match.group(1)
-                  value, _, comment = raw.partition("#")
-                  value = value.strip().strip("'\"")
-                  comment = comment.strip()
-
-                  if value.startswith("./"):
-                      continue
-                  if value.startswith("docker://"):
-                      if "@sha256:" not in value:
-                          errors.append(
-                              f"{path}:{number}: {value} is an image reference without an @sha256 digest"
-                          )
-                      continue
-                  if value.startswith("."):
-                      errors.append(
-                          f"{path}:{number}: {value} is a local path but does not start with ./"
-                      )
-                      continue
-
-                  pins += 1
-                  if not SHA.match(value):
-                      errors.append(
-                          f"{path}:{number}: {value} is not pinned to a 40-character commit SHA"
-                      )
-                      continue
-                  if not comment:
-                      errors.append(
-                          f"{path}:{number}: {value} has no trailing version comment"
-                      )
-
-          for error in errors:
-              print(f"::error::{error}")
-          print(f"checked {len(files)} files, {pins} third-party pins, {len(errors)} problems")
-          sys.exit(1 if errors else 0)
-          PY
+        run: vjs .github/scripts/check-action-pins.vts

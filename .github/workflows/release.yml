@@ -63,38 +63,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: ./.github/actions/setup-vjs
+
       - name: Compare the tag with Cargo.toml
         env:
           TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import os
-          import sys
-          import tomllib
-
-          with open("Cargo.toml", "rb") as handle:
-              manifest = tomllib.load(handle)
-
-          package = manifest.get("package")
-          if not isinstance(package, dict):
-              sys.exit("Cargo.toml has no [package] table")
-
-          version = package.get("version")
-          if not isinstance(version, str):
-              sys.exit(
-                  "Cargo.toml [package] version is not a literal string. "
-                  "This template expects a single crate, not an inherited workspace version."
-              )
-
-          tag = os.environ["TAG"]
-          expected = f"v{version}"
-          print(f"tag: {tag}")
-          print(f"Cargo.toml version: {version}")
-          if tag != expected:
-              print(f"::error::tag {tag} does not match {expected} from Cargo.toml")
-              sys.exit(1)
-          PY
+        run: vjs .github/scripts/check-release-tag.vts
 
   publish:
     name: publish to crates.io

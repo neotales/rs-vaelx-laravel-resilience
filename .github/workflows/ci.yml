@@ -68,16 +68,10 @@ jobs:
         with:
           cache-key: msrv
 
+      - uses: ./.github/actions/setup-vjs
+
       - name: Check the declared minimum Rust version
-        run: |
-          set -euo pipefail
-          declared=$(cargo metadata --no-deps --format-version 1 \
-            | python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["rust_version"] or "")')
-          echo "rust-version: ${declared:-<unset>}"
-          if [ "$declared" != "1.100" ]; then
-            echo "::error::Cargo.toml must declare rust-version = \"1.100\", found ${declared:-<unset>}."
-            exit 1
-          fi
+        run: vjs .github/scripts/check-msrv.vts
 
       - name: Test on the minimum supported Rust version
         run: cargo test --all-targets --all-features

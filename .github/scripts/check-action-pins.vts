@@ -1,0 +1,92 @@
+import { readDir, readTextFile } from "vael:fs";
+import { posix as path } from "vael:path";
+import process from "node:process";
+
+const SHA = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$/;
+const USE = /^\s*(?:-\s+)?uses:\s*(.+?)\s*$/;
+
+function collectWorkflowFiles(rootDir: string): string[] {
+  const results: string[] = [];
+
+  function walk(dir: string): void {
+    const entries = readDir(dir).sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    );
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory) {
+        walk(fullPath);
+      } else if (entry.name.endsWith(".yml") || entry.name.endsWith(".yaml")) {
+        results.push(fullPath);
+      }
+    }
+  }
+
+  walk(rootDir);
+  return results.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+const files = collectWorkflowFiles(".github");
+if (files.length === 0) {
+  console.log("::error::no workflow or action files found under .github");
+  process.exit(1);
+}
+
+const errors: string[] = [];
+let pins = 0;
+
+for (const filePath of files) {
+  const lines = readTextFile(filePath).split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const match = USE.exec(line);
+    if (!match) {
+      continue;
+    }
+
+    const lineNumber = i + 1;
+    const raw = match[1]!;
+    const hashIdx = raw.indexOf("#");
+    const rawValue = hashIdx === -1 ? raw : raw.slice(0, hashIdx);
+    const rawComment = hashIdx === -1 ? "" : raw.slice(hashIdx + 1);
+    const value = rawValue.trim().replace(/^['"]+|['"]+$/g, "");
+    const comment = rawComment.trim();
+
+    if (value.startsWith("./")) {
+      continue;
+    }
+    if (value.startsWith("docker://")) {
+      if (!value.includes("@sha256:")) {
+        errors.push(
+          `${filePath}:${lineNumber}: ${value} is an image reference without an @sha256 digest`,
+        );
+      }
+      continue;
+    }
+    if (value.startsWith(".")) {
+      errors.push(
+        `${filePath}:${lineNumber}: ${value} is a local path but does not start with ./`,
+      );
+      continue;
+    }
+
+    pins += 1;
+    if (!SHA.test(value)) {
+      errors.push(
+        `${filePath}:${lineNumber}: ${value} is not pinned to a 40-character commit SHA`,
+      );
+      continue;
+    }
+    if (!comment) {
+      errors.push(`${filePath}:${lineNumber}: ${value} has no trailing version comment`);
+    }
+  }
+}
+
+for (const error of errors) {
+  console.log(`::error::${error}`);
+}
+console.log(`checked ${files.length} files, ${pins} third-party pins, ${errors.length} problems`);
+if (errors.length > 0) {
+  process.exit(1);
+}

@@ -1,0 +1,24 @@
+name: Setup VaelJS
+description: Install the pinned vjs binary for Linux x86_64.
+
+runs:
+  using: composite
+  steps:
+    - name: Install vjs 0.0.0-alpha.13
+      shell: bash
+      run: |
+        set -euo pipefail
+        url="https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.13/vjs-v0.0.0-alpha.13-linux-amd64.tar.gz"
+        expected_sha256="087eb239de58be0d57aeb31c8fbf132c6f4ee3e35838501052a485b193c9d0df"
+        archive="${RUNNER_TEMP}/vjs-v0.0.0-alpha.13-linux-amd64.tar.gz"
+        bin_dir="${RUNNER_TEMP}/vjs/bin"
+
+        curl -fsSL "$url" -o "$archive"
+        echo "${expected_sha256}  ${archive}" | sha256sum -c -
+
+        mkdir -p "$bin_dir"
+        tar -xzf "$archive" -C "$bin_dir" vjs
+        chmod +x "${bin_dir}/vjs"
+        echo "$bin_dir" >> "$GITHUB_PATH"
+        rm -f "$archive"
+        "${bin_dir}/vjs" --version

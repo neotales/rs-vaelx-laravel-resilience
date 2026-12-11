@@ -1,0 +1,37 @@
+import { readTextFile } from "vael:fs";
+import process from "node:process";
+import { parseToml, type TomlTable } from "./toml.vts";
+
+function isTable(value: unknown): value is TomlTable {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const manifest = parseToml(readTextFile("Cargo.toml"));
+const pkg = manifest.package;
+if (!isTable(pkg)) {
+  console.log("::error::Cargo.toml has no [package] table");
+  process.exit(1);
+}
+
+const version = pkg.version;
+if (typeof version !== "string") {
+  console.log(
+    "::error::Cargo.toml [package] version is not a literal string. " +
+      "This template expects a single crate, not an inherited workspace version.",
+  );
+  process.exit(1);
+}
+
+const tag = process.env.TAG ?? "";
+if (!tag) {
+  console.log("::error::TAG environment variable is required");
+  process.exit(1);
+}
+
+const expected = `v${version}`;
+console.log(`tag: ${tag}`);
+console.log(`Cargo.toml version: ${version}`);
+if (tag !== expected) {
+  console.log(`::error::tag ${tag} does not match ${expected} from Cargo.toml`);
+  process.exit(1);
+}

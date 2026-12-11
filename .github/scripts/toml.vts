@@ -1,0 +1,603 @@
+// Minimal, self-contained TOML parser for Cargo.toml and Cargo.lock files.
+
+export type TomlTable = { [key: string]: TomlValue };
+export type TomlValue =
+  | string
+  | number
+  | boolean
+  | TomlValue[]
+  | TomlTable;
+
+export class TomlParseError extends Error {
+  readonly line: number;
+  readonly column: number;
+
+  constructor(message: string, line: number, column: number) {
+    super(`TOML parse error at ${line}:${column}: ${message}`);
+    this.name = "TomlParseError";
+    this.line = line;
+    this.column = column;
+  }
+}
+
+function isPlainObject(value: unknown): value is TomlTable {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isBareKeyChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    (code >= 48 && code <= 57) || // 0-9
+    code === 95 || // _
+    code === 45 // -
+  );
+}
+
+function isDigit(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return code >= 48 && code <= 57;
+}
+
+class Parser {
+  private readonly src: string;
+  private pos = 0;
+  private line = 1;
+  private col = 1;
+
+  constructor(src: string) {
+    // Normalize CRLF and strip optional UTF-8 BOM.
+    const clean = src.startsWith("\uFEFF") ? src.slice(1) : src;
+    this.src = clean.replace(/\r\n/g, "\n");
+  }
+
+  private eof(): boolean {
+    return this.pos >= this.src.length;
+  }
+
+  private peek(offset = 0): string {
+    return this.src[this.pos + offset] ?? "";
+  }
+
+  private startsWith(prefix: string): boolean {
+    return this.src.startsWith(prefix, this.pos);
+  }
+
+  private advance(count = 1): void {
+    for (let i = 0; i < count && this.pos < this.src.length; i++) {
+      if (this.src[this.pos] === "\n") {
+        this.line += 1;
+        this.col = 1;
+      } else {
+        this.col += 1;
+      }
+      this.pos += 1;
+    }
+  }
+
+  private error(message: string): TomlParseError {
+    return new TomlParseError(message, this.line, this.col);
+  }
+
+  private skipHorizontalSpace(): void {
+    while (!this.eof()) {
+      const ch = this.peek();
+      if (ch === " " || ch === "\t") {
+        this.advance();
+      } else {
+        break;
+      }
+    }
+  }
+
+  private skipComment(): void {
+    if (this.peek() === "#") {
+      while (!this.eof() && this.peek() !== "\n") {
+        this.advance();
+      }
+    }
+  }
+
+  private skipWhitespaceAndComments(): void {
+    while (!this.eof()) {
+      const ch = this.peek();
+      if (ch === " " || ch === "\t" || ch === "\n") {
+        this.advance();
+      } else if (ch === "#") {
+        this.skipComment();
+      } else {
+        break;
+      }
+    }
+  }
+
+  private expectLineEndOrEof(): void {
+    this.skipHorizontalSpace();
+    this.skipComment();
+    if (!this.eof()) {
+      if (this.peek() === "\n") {
+        this.advance();
+      } else {
+        throw this.error(`unexpected trailing character ${JSON.stringify(this.peek())}`);
+      }
+    }
+  }
+
+  parseDocument(): TomlTable {
+    const root: TomlTable = {};
+    let current: TomlTable = root;
+
+    while (true) {
+      this.skipWhitespaceAndComments();
+      if (this.eof()) {
+        break;
+      }
+
+      if (this.peek() === "[") {
+        if (this.startsWith("[[")) {
+          this.advance(2);
+          const path = this.parseKeyPath();
+          this.skipHorizontalSpace();
+          if (!this.startsWith("]]")) {
+            throw this.error("expected closing ']]' for array of tables");
+          }
+          this.advance(2);
+          this.expectLineEndOrEof();
+          current = this.enterArrayTable(root, path);
+        } else {
+          this.advance(1);
+          const path = this.parseKeyPath();
+          this.skipHorizontalSpace();
+          if (this.peek() !== "]") {
+            throw this.error("expected closing ']' for table header");
+          }
+          this.advance(1);
+          this.expectLineEndOrEof();
+          current = this.enterTable(root, path);
+        }
+      } else {
+        const path = this.parseKeyPath();
+        this.skipHorizontalSpace();
+        if (this.peek() !== "=") {
+          throw this.error(`expected '=' after key ${path.join(".")}`);
+        }
+        this.advance(1);
+        this.skipHorizontalSpace();
+        const value = this.parseValue();
+        this.expectLineEndOrEof();
+        this.assignPath(current, path, value);
+      }
+    }
+
+    return root;
+  }
+
+  private enterTable(root: TomlTable, path: string[]): TomlTable {
+    let node: TomlTable = root;
+    for (const seg of path) {
+      const existing = node[seg];
+      if (existing === undefined) {
+        const created: TomlTable = {};
+        node[seg] = created;
+        node = created;
+      } else if (Array.isArray(existing)) {
+        const last = existing[existing.length - 1];
+        if (!isPlainObject(last)) {
+          throw this.error(`cannot traverse non-table element in array '${seg}'`);
+        }
+        node = last;
+      } else if (isPlainObject(existing)) {
+        node = existing;
+      } else {
+        throw this.error(`cannot redefine non-table key '${seg}' as table`);
+      }
+    }
+    return node;
+  }
+
+  private enterArrayTable(root: TomlTable, path: string[]): TomlTable {
+    let node: TomlTable = root;
+    for (let i = 0; i < path.length - 1; i++) {
+      const seg = path[i]!;
+      const existing = node[seg];
+      if (existing === undefined) {
+        const created: TomlTable = {};
+        node[seg] = created;
+        node = created;
+      } else if (Array.isArray(existing)) {
+        const last = existing[existing.length - 1];
+        if (!isPlainObject(last)) {
+          throw this.error(`cannot traverse non-table element in array '${seg}'`);
+        }
+        node = last;
+      } else if (isPlainObject(existing)) {
+        node = existing;
+      } else {
+        throw this.error(`cannot traverse non-table key '${seg}'`);
+      }
+    }
+    const leaf = path[path.length - 1]!;
+    const existingLeaf = node[leaf];
+    const fresh: TomlTable = {};
+    if (existingLeaf === undefined) {
+      node[leaf] = [fresh];
+    } else if (Array.isArray(existingLeaf)) {
+      existingLeaf.push(fresh);
+    } else {
+      throw this.error(`cannot redefine non-array key '${leaf}' as array of tables`);
+    }
+    return fresh;
+  }
+
+  private assignPath(table: TomlTable, path: string[], value: TomlValue): void {
+    let node = table;
+    for (let i = 0; i < path.length - 1; i++) {
+      const seg = path[i]!;
+      const existing = node[seg];
+      if (existing === undefined) {
+        const created: TomlTable = {};
+        node[seg] = created;
+        node = created;
+      } else if (isPlainObject(existing)) {
+        node = existing;
+      } else {
+        throw this.error(`cannot traverse non-table key '${seg}'`);
+      }
+    }
+    const leaf = path[path.length - 1]!;
+    node[leaf] = value;
+  }
+
+  private parseKeyPath(): string[] {
+    const parts: string[] = [];
+    while (true) {
+      this.skipHorizontalSpace();
+      parts.push(this.parseSimpleKey());
+      this.skipHorizontalSpace();
+      if (this.peek() === ".") {
+        this.advance(1);
+      } else {
+        break;
+      }
+    }
+    return parts;
+  }
+
+  private parseSimpleKey(): string {
+    const ch = this.peek();
+    if (ch === '"') {
+      return this.parseBasicString();
+    }
+    if (ch === "'") {
+      return this.parseLiteralString();
+    }
+    let key = "";
+    while (!this.eof() && isBareKeyChar(this.peek())) {
+      key += this.peek();
+      this.advance(1);
+    }
+    if (key.length === 0) {
+      throw this.error(`expected key, got ${JSON.stringify(this.peek() || "<EOF>")}`);
+    }
+    return key;
+  }
+
+  private parseValue(): TomlValue {
+    if (this.eof()) {
+      throw this.error("expected value, found EOF");
+    }
+    if (this.startsWith('"""')) {
+      return this.parseMultilineBasicString();
+    }
+    if (this.startsWith("'''")) {
+      return this.parseMultilineLiteralString();
+    }
+    const ch = this.peek();
+    if (ch === '"') {
+      return this.parseBasicString();
+    }
+    if (ch === "'") {
+      return this.parseLiteralString();
+    }
+    if (ch === "[") {
+      return this.parseArray();
+    }
+    if (ch === "{") {
+      return this.parseInlineTable();
+    }
+    return this.parseScalar();
+  }
+
+  private parseEscape(): string {
+    if (this.eof()) {
+      throw this.error("unterminated escape sequence");
+    }
+    const esc = this.peek();
+    this.advance(1);
+    switch (esc) {
+      case "b":
+        return "\b";
+      case "t":
+        return "\t";
+      case "n":
+        return "\n";
+      case "f":
+        return "\f";
+      case "r":
+        return "\r";
+      case '"':
+        return '"';
+      case "\\":
+        return "\\";
+      case "u":
+        return this.parseUnicodeEscape(4);
+      case "U":
+        return this.parseUnicodeEscape(8);
+      default:
+        throw this.error(`invalid escape sequence '\\${esc}'`);
+    }
+  }
+
+  private parseUnicodeEscape(digits: number): string {
+    let hex = "";
+    for (let i = 0; i < digits; i++) {
+      if (this.eof()) {
+        throw this.error("incomplete unicode escape");
+      }
+      hex += this.peek();
+      this.advance(1);
+    }
+    if (!/^[0-9a-fA-F]+$/.test(hex)) {
+      throw this.error(`invalid unicode escape '\\u${hex}'`);
+    }
+    const cp = Number.parseInt(hex, 16);
+    return String.fromCodePoint(cp);
+  }
+
+  private parseBasicString(): string {
+    this.advance(1); // opening '"'
+    let out = "";
+    while (!this.eof()) {
+      const ch = this.peek();
+      if (ch === '"') {
+        this.advance(1);
+        return out;
+      }
+      if (ch === "\n") {
+        throw this.error("newline inside basic string");
+      }
+      if (ch === "\\") {
+        this.advance(1);
+        out += this.parseEscape();
+      } else {
+        out += ch;
+        this.advance(1);
+      }
+    }
+    throw this.error("unterminated basic string");
+  }
+
+  private parseMultilineBasicString(): string {
+    this.advance(3); // opening '"""'
+    if (this.peek() === "\n") {
+      this.advance(1);
+    }
+    let out = "";
+    while (!this.eof()) {
+      if (this.startsWith('"""')) {
+        // Consume up to 2 extra quotes belonging to string content before closing """.
+        let quoteCount = 0;
+        while (this.peek(quoteCount) === '"' && quoteCount < 5) {
+          quoteCount += 1;
+        }
+        if (quoteCount > 5) {
+          throw this.error("too many quotes inside multiline basic string");
+        }
+        if (quoteCount >= 3) {
+          const extra = quoteCount - 3;
+          out += '"'.repeat(extra);
+          this.advance(quoteCount);
+          return out;
+        }
+      }
+      const ch = this.peek();
+      if (ch === "\\") {
+        this.advance(1);
+        // Line-ending backslash trims all whitespace & newlines until next non-whitespace char.
+        let lookahead = 0;
+        let hasNewline = false;
+        while (true) {
+          const w = this.peek(lookahead);
+          if (w === " " || w === "\t") {
+            lookahead += 1;
+          } else if (w === "\n") {
+            hasNewline = true;
+            lookahead += 1;
+          } else {
+            break;
+          }
+        }
+        if (hasNewline) {
+          this.advance(lookahead);
+        } else {
+          out += this.parseEscape();
+        }
+      } else {
+        out += ch;
+        this.advance(1);
+      }
+    }
+    throw this.error("unterminated multiline basic string");
+  }
+
+  private parseLiteralString(): string {
+    this.advance(1); // opening "'"
+    let out = "";
+    while (!this.eof()) {
+      const ch = this.peek();
+      if (ch === "'") {
+        this.advance(1);
+        return out;
+      }
+      if (ch === "\n") {
+        throw this.error("newline inside literal string");
+      }
+      out += ch;
+      this.advance(1);
+    }
+    throw this.error("unterminated literal string");
+  }
+
+  private parseMultilineLiteralString(): string {
+    this.advance(3); // opening "'''"
+    if (this.peek() === "\n") {
+      this.advance(1);
+    }
+    let out = "";
+    while (!this.eof()) {
+      if (this.startsWith("'''")) {
+        let quoteCount = 0;
+        while (this.peek(quoteCount) === "'" && quoteCount < 5) {
+          quoteCount += 1;
+        }
+        if (quoteCount >= 3) {
+          out += "'".repeat(quoteCount - 3);
+          this.advance(quoteCount);
+          return out;
+        }
+      }
+      out += this.peek();
+      this.advance(1);
+    }
+    throw this.error("unterminated multiline literal string");
+  }
+
+  private parseArray(): TomlValue[] {
+    this.advance(1); // opening '['
+    const items: TomlValue[] = [];
+    while (true) {
+      this.skipWhitespaceAndComments();
+      if (this.eof()) {
+        throw this.error("unterminated array");
+      }
+      if (this.peek() === "]") {
+        this.advance(1);
+        return items;
+      }
+      items.push(this.parseValue());
+      this.skipWhitespaceAndComments();
+      if (this.peek() === ",") {
+        this.advance(1);
+        continue;
+      }
+      if (this.peek() === "]") {
+        this.advance(1);
+        return items;
+      }
+      throw this.error(`expected ',' or ']' in array, got ${JSON.stringify(this.peek())}`);
+    }
+  }
+
+  private parseInlineTable(): TomlTable {
+    this.advance(1); // opening '{'
+    const table: TomlTable = {};
+    while (true) {
+      this.skipWhitespaceAndComments();
+      if (this.eof()) {
+        throw this.error("unterminated inline table");
+      }
+      if (this.peek() === "}") {
+        this.advance(1);
+        return table;
+      }
+      const path = this.parseKeyPath();
+      this.skipHorizontalSpace();
+      if (this.peek() !== "=") {
+        throw this.error(`expected '=' after key ${path.join(".")} in inline table`);
+      }
+      this.advance(1);
+      this.skipHorizontalSpace();
+      const value = this.parseValue();
+      this.assignPath(table, path, value);
+      this.skipWhitespaceAndComments();
+      if (this.peek() === ",") {
+        this.advance(1);
+        continue;
+      }
+      if (this.peek() === "}") {
+        this.advance(1);
+        return table;
+      }
+      throw this.error(`expected ',' or '}' in inline table, got ${JSON.stringify(this.peek())}`);
+    }
+  }
+
+  private parseScalar(): TomlValue {
+    let raw = "";
+    while (!this.eof()) {
+      const ch = this.peek();
+      if (
+        ch === " " ||
+        ch === "\t" ||
+        ch === "\n" ||
+        ch === "#" ||
+        ch === "," ||
+        ch === "]" ||
+        ch === "}"
+      ) {
+        break;
+      }
+      raw += ch;
+      this.advance(1);
+    }
+
+    if (raw === "true") {
+      return true;
+    }
+    if (raw === "false") {
+      return false;
+    }
+    if (raw === "inf" || raw === "+inf") {
+      return Infinity;
+    }
+    if (raw === "-inf") {
+      return -Infinity;
+    }
+    if (raw === "nan" || raw === "+nan" || raw === "-nan") {
+      return Number.NaN;
+    }
+
+    const cleaned = raw.replace(/_/g, "");
+    if (/^[+-]?0x[0-9a-fA-F]+$/.test(cleaned)) {
+      return Number.parseInt(cleaned, 16);
+    }
+    if (/^[+-]?0o[0-7]+$/.test(cleaned)) {
+      const sign = cleaned.startsWith("-") ? -1 : 1;
+      return sign * Number.parseInt(cleaned.replace(/^[+-]?0o/, ""), 8);
+    }
+    if (/^[+-]?0b[01]+$/.test(cleaned)) {
+      const sign = cleaned.startsWith("-") ? -1 : 1;
+      return sign * Number.parseInt(cleaned.replace(/^[+-]?0b/, ""), 2);
+    }
+    if (/^[+-]?\d+$/.test(cleaned)) {
+      return Number(cleaned);
+    }
+    if (/^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(cleaned)) {
+      return Number(cleaned);
+    }
+    // Keep TOML datetimes as strings if encountered.
+    if (/^\d{4}-\d{2}-\d{2}/.test(raw) || /^\d{2}:\d{2}:\d{2}/.test(raw)) {
+      return raw;
+    }
+
+    if (raw.length === 0 || (!isDigit(raw[0]!) && raw[0] !== "+" && raw[0] !== "-")) {
+      throw this.error(`invalid value ${JSON.stringify(raw)}`);
+    }
+    throw this.error(`invalid scalar ${JSON.stringify(raw)}`);
+  }
+}
+
+export function parseToml(input: string): TomlTable {
+  return new Parser(input).parseDocument();
+}
