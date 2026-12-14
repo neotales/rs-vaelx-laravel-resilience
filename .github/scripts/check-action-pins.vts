@@ -1,92 +1,426 @@
-import { readDir, readTextFile } from "vael:fs";
-import { posix as path } from "vael:path";
+import { readdirSync, lstatSync, readFileSync } from "node:fs";
+import { basename, join, resolve, sep } from "node:path";
 import process from "node:process";
+import { parseYaml, type Node } from "./lib/yaml12.vts";
 
-const SHA = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$/;
-const USE = /^\s*(?:-\s+)?uses:\s*(.+?)\s*$/;
+const root = resolve(".");
+const external = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$/;
+// https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows
+const workflowEvents = new Set([
+  "branch_protection_rule", "check_run", "check_suite", "create", "delete",
+  "deployment", "deployment_status", "discussion", "discussion_comment", "fork",
+  "gollum", "image_version", "issue_comment", "issues", "label", "merge_group", "milestone",
+  "page_build", "public", "pull_request",
+  "pull_request_review", "pull_request_review_comment", "pull_request_target",
+  "push", "registry_package", "release", "repository_dispatch", "schedule",
+  "status", "watch", "workflow_call", "workflow_dispatch", "workflow_run",
+]);
 
-function collectWorkflowFiles(rootDir: string): string[] {
-  const results: string[] = [];
-
-  function walk(dir: string): void {
-    const entries = readDir(dir).sort((a, b) =>
-      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
-    );
-    for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory) {
-        walk(fullPath);
-      } else if (entry.name.endsWith(".yml") || entry.name.endsWith(".yaml")) {
-        results.push(fullPath);
-      }
-    }
-  }
-
-  walk(rootDir);
-  return results.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-}
-
-const files = collectWorkflowFiles(".github");
-if (files.length === 0) {
-  console.log("::error::no workflow or action files found under .github");
-  process.exit(1);
-}
-
-const errors: string[] = [];
-let pins = 0;
-
-for (const filePath of files) {
-  const lines = readTextFile(filePath).split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    const match = USE.exec(line);
-    if (!match) {
-      continue;
-    }
-
-    const lineNumber = i + 1;
-    const raw = match[1]!;
-    const hashIdx = raw.indexOf("#");
-    const rawValue = hashIdx === -1 ? raw : raw.slice(0, hashIdx);
-    const rawComment = hashIdx === -1 ? "" : raw.slice(hashIdx + 1);
-    const value = rawValue.trim().replace(/^['"]+|['"]+$/g, "");
-    const comment = rawComment.trim();
-
-    if (value.startsWith("./")) {
-      continue;
-    }
-    if (value.startsWith("docker://")) {
-      if (!value.includes("@sha256:")) {
-        errors.push(
-          `${filePath}:${lineNumber}: ${value} is an image reference without an @sha256 digest`,
-        );
-      }
-      continue;
-    }
-    if (value.startsWith(".")) {
-      errors.push(
-        `${filePath}:${lineNumber}: ${value} is a local path but does not start with ./`,
-      );
-      continue;
-    }
-
-    pins += 1;
-    if (!SHA.test(value)) {
-      errors.push(
-        `${filePath}:${lineNumber}: ${value} is not pinned to a 40-character commit SHA`,
-      );
-      continue;
-    }
-    if (!comment) {
-      errors.push(`${filePath}:${lineNumber}: ${value} has no trailing version comment`);
-    }
+function collect(dir: string, accept: (path: string) => boolean, files: string[]): void {
+  const stat = lstatSync(dir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("invalid YAML directory");
+  for (const name of readdirSync(dir).sort()) {
+    const path = join(dir, name);
+    const entry = lstatSync(path);
+    if (entry.isSymbolicLink()) throw new Error("symlink in YAML directory");
+    if (entry.isDirectory()) collect(path, accept, files);
+    else if (entry.isFile() && accept(path)) files.push(path);
   }
 }
 
-for (const error of errors) {
-  console.log(`::error::${error}`);
+function local(value: string): void {
+  if (!/^\.\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/.test(value) ||
+      value.slice(2).split("/").some(part => part === "." || part === ".."))
+    throw new Error("invalid local reference");
+  const path = resolve(root, value);
+  if (!path.startsWith(root + sep)) throw new Error("local reference escapes repository");
+  let current = root;
+  for (const part of value.slice(2).split("/")) {
+    current = join(current, part);
+    let stat;
+    try { stat = lstatSync(current); } catch { throw new Error("local reference does not exist"); }
+    if (stat.isSymbolicLink()) throw new Error("symlink in local reference");
+  }
 }
-console.log(`checked ${files.length} files, ${pins} third-party pins, ${errors.length} problems`);
-if (errors.length > 0) {
-  process.exit(1);
+
+// GitHub's context-availability table is keyed by workflow path. Keep the
+// narrow exceptions (notably credentials, environment.url and step if)
+// separate: inheriting the parent's contexts silently accepts invalid YAML.
+// https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#context-availability
+function availability(path: string[], action: boolean): { contexts: string[]; hash: boolean; status: boolean } {
+  const common = ["github", "inputs", "vars"];
+  const job = [...common, "needs", "strategy", "matrix"];
+  const step = [...job, "secrets", "steps", "job", "runner", "env"];
+  const none = { contexts: [], hash: false, status: false };
+  const allow = (contexts: string[], hash = false, status = false) => ({ contexts, hash, status });
+  if (action) {
+    if (path[0] === "runs" && path[1] === "steps" && path[2] === "*") {
+      if (["if", "name", "env", "with", "run", "shell", "working-directory", "continue-on-error", "timeout-minutes"].includes(path[3]!))
+        return allow(["github", "inputs", "env", "steps", "runner", "job", "strategy", "matrix"], true, path[3] === "if");
+    }
+    if (path.length === 3 && path[0] === "outputs" && path[2] === "value")
+      return allow(["steps", "inputs", "github", "env", "runner", "job"]);
+    if (path.length === 2 && path[0] === "runs" &&
+        ["image", "args", "entrypoint"].includes(path[1]!))
+      return allow(["github", "inputs", "env", "runner", "job", "strategy", "matrix"]);
+    return none;
+  }
+  if (path.length === 1 && path[0] === "run-name") return allow(common);
+  if (path.length === 2 && path[0] === "env") return allow([...common, "secrets"]);
+  if (path[0] === "concurrency" &&
+      (path.length === 1 || (path.length === 2 && ["group", "cancel-in-progress"].includes(path[1]!)))) return allow(common);
+  if (path.length === 5 && path[0] === "on" && path[1] === "workflow_call") {
+    if (path[2] === "inputs" && path[4] === "default") return allow(common);
+    if (path[2] === "outputs" && path[4] === "value") return allow([...common, "jobs"]);
+  }
+  if (path[0] !== "jobs" || path.length < 3) return none;
+  const field = path[2]!;
+  if (field === "steps" && path[3] === "*") {
+    const key = path[4];
+    if (key === "if" && path.length === 5) return allow(step.filter(context => context !== "secrets"), true, true);
+    if (["name", "run", "working-directory", "continue-on-error", "timeout-minutes"].includes(key!) && path.length === 5)
+      return allow(step, true);
+    if (["env", "with"].includes(key!) && path.length === 6) return allow(step, true);
+    return none;
+  }
+  if (field === "if" && path.length === 3) return allow([...common, "needs"], false, true);
+  if (field === "strategy" && (path.length === 3 ||
+      (path.length === 4 && ["fail-fast", "max-parallel"].includes(path[3]!)) ||
+      (path.length >= 4 && path[3] === "matrix"))) return allow([...common, "needs"]);
+  if (["name", "timeout-minutes", "continue-on-error"].includes(field) && path.length === 3) return allow(job);
+  if (field === "runs-on" && (path.length === 3 || (path.length === 4 && ["*", "group", "labels"].includes(path[3]!)) ||
+      (path.length === 5 && path[3] === "labels" && path[4] === "*"))) return allow(job);
+  if (field === "concurrency" &&
+      (path.length === 3 || (path.length === 4 && ["group", "cancel-in-progress"].includes(path[3]!)))) return allow(job);
+  if (field === "env" && path.length === 4) return allow([...job, "secrets"]);
+  if (field === "outputs" && path.length === 4) return allow(step);
+  if (field === "with" && path.length === 4) return allow(job);
+  if (field === "secrets" && path.length === 4) return allow([...job, "secrets"]);
+  if (field === "defaults" && path.length === 5 && path[3] === "run" &&
+      ["shell", "working-directory"].includes(path[4]!)) return allow([...job, "env"]);
+  if (field === "environment") {
+    if (path.length === 3 || (path.length === 4 && path[3] === "name")) return allow(job);
+    if (path.length === 4 && path[3] === "url") return allow([...job, "job", "runner", "env", "steps"]);
+    return none;
+  }
+  if (field === "container" || field === "services") {
+    const base = field === "container" ? 3 : 4; // service id occupies one segment
+    if (path.length === base) return allow(job);
+    if (path[base] === "credentials" && path.length === base + 2 &&
+        ["username", "password"].includes(path[base + 1]!)) return allow([...job, "env", "secrets"]);
+    if (path[base] === "env" && path.length === base + 2) return allow([...job, "job", "runner", "env", "secrets"]);
+    if (["image", "options"].includes(path[base]!) && path.length === base + 1) return allow(job);
+    if (["ports", "volumes"].includes(path[base]!) && path.length === base + 2 && path[base + 1] === "*") return allow(job);
+  }
+  return none;
+}
+
+// Parse rather than grep expressions: an allowed context followed by malformed
+// or unrecognized syntax must not make an invalid expression pass the gate.
+function validateExpression(expression: string, path: string[], allowed: ReturnType<typeof availability>): void {
+  type Token = { kind: string; value: string };
+  const tokens: Token[] = [];
+  let i = 0;
+  while (i < expression.length) {
+    const rest = expression.slice(i);
+    const space = /^\s+/.exec(rest);
+    if (space) { i += space[0].length; continue; }
+    if (rest[0] === "'") {
+      let end = i + 1;
+      let closed = false;
+      while (end < expression.length) {
+        if (expression[end] === "'") {
+          if (expression[end + 1] === "'") { end += 2; continue; }
+          end++; closed = true; break;
+        }
+        end++;
+      }
+      if (!closed) throw new Error(`unterminated expression string at ${path.join(".")}`);
+      tokens.push({ kind: "literal", value: "" });
+      i = end; continue;
+    }
+    const number = /^-?(?:0[xX][0-9a-fA-F]+|(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(rest);
+    if (number) { tokens.push({ kind: "literal", value: number[0] }); i += number[0].length; continue; }
+    const identifier = /^[A-Za-z_][A-Za-z0-9_-]*/.exec(rest);
+    if (identifier) { tokens.push({ kind: "id", value: identifier[0].toLowerCase() }); i += identifier[0].length; continue; }
+    const operator = /^(?:&&|\|\||==|!=|<=|>=|[!<>()\[\].,*])/.exec(rest);
+    if (!operator) throw new Error(`unsupported expression token at ${path.join(".")}`);
+    tokens.push({ kind: operator[0], value: operator[0] });
+    i += operator[0].length;
+  }
+  let pos = 0;
+  const at = (kind: string) => tokens[pos]?.kind === kind;
+  function expect(kind: string): void {
+    if (!at(kind)) throw new Error(`invalid expression at ${path.join(".")}`);
+    pos++;
+  }
+  function primary(): void {
+    if (at("(")) { pos++; binary(0); expect(")"); return; }
+    if (at("literal")) { pos++; return; }
+    if (!at("id")) throw new Error(`invalid expression at ${path.join(".")}`);
+    const name = tokens[pos++]!.value;
+    if (at("(")) {
+      const ordinary = ["contains", "startswith", "endswith", "format", "join", "tojson", "fromjson"];
+      if (!ordinary.includes(name) && !(name === "hashfiles" && allowed.hash) &&
+          !(["always", "cancelled", "success", "failure"].includes(name) && allowed.status))
+        throw new Error(`function ${name} unavailable at ${path.join(".")}`);
+      pos++;
+      let count = 0;
+      if (!at(")")) {
+        binary(0);
+        count++;
+        while (at(",")) { pos++; binary(0); count++; }
+      }
+      expect(")");
+      const ranges: Record<string, [number, number]> = {
+        contains: [2, 2], startswith: [2, 2], endswith: [2, 2],
+        format: [1, Infinity], join: [1, 2], tojson: [1, 1], fromjson: [1, 1],
+        hashfiles: [1, Infinity], always: [0, 0], cancelled: [0, 0], success: [0, 0], failure: [0, 0],
+      };
+      const range = ranges[name]!;
+      if (count < range[0] || count > range[1]) throw new Error(`invalid function arguments at ${path.join(".")}`);
+    } else if (!["true", "false", "null"].includes(name) && !allowed.contexts.includes(name)) {
+      throw new Error(`context ${name} unavailable at ${path.join(".")}`);
+    }
+    while (at(".") || at("[")) {
+      if (at(".")) {
+        pos++;
+        if (!at("id") && !at("*")) throw new Error(`invalid expression property at ${path.join(".")}`);
+        pos++;
+      } else {
+        pos++;
+        if (at("*")) pos++;
+        else binary(0);
+        expect("]");
+      }
+    }
+  }
+  function unary(): void {
+    if (at("!")) { pos++; unary(); } else primary();
+  }
+  const precedence: Record<string, number> = { "||": 1, "&&": 2, "==": 3, "!=": 3, "<": 4, "<=": 4, ">": 4, ">=": 4 };
+  function binary(min: number): void {
+    unary();
+    while (pos < tokens.length) {
+      const priority = precedence[tokens[pos]!.kind];
+      if (priority === undefined || priority < min) break;
+      pos++;
+      binary(priority + 1);
+    }
+  }
+  binary(0);
+  if (pos !== tokens.length) throw new Error(`invalid expression at ${path.join(".")}`);
+  if (!allowed.contexts.length) throw new Error(`expression unsupported at ${path.join(".")}`);
+}
+
+function checkExpressions(value: string, path: string[], action: boolean): void {
+  const expressions: string[] = [];
+  const re = /\$\{\{([\s\S]*?)\}\}/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(value))) expressions.push(match[1]!);
+  if (value.replace(re, "").includes("${{")) throw new Error("unterminated expression");
+  if (path[path.length - 1] === "if" && !expressions.length) expressions.push(value);
+  const allowed = availability(path, action);
+  for (const expression of expressions) validateExpression(expression, path, allowed);
+}
+
+function checkFile(file: string): number {
+  const tree = parseYaml(readFileSync(file, "utf8"));
+  if (tree.kind !== "map") throw new Error("document root must be a mapping");
+  const action = /(?:^|\/)action\.ya?ml$/.test(file);
+  function field(node: Node, key: string): Node | undefined {
+    return node.kind === "map" ? node.entries.find(entry => entry.key === key)?.value : undefined;
+  }
+  function steps(node: Node | undefined): void {
+    if (!node || node.kind !== "seq" || node.items.some(item => item.kind !== "map"))
+      throw new Error("steps must be a sequence of mappings");
+  }
+  // A container or service image is a dependency too: it must be pinned by
+  // an immutable sha256 digest, never by a mutable tag or floating name.
+  function pinnedImage(value: string, line: number, label: string): void {
+    const ref = value.startsWith("docker://") ? value.slice("docker://".length) : value;
+    const match = /^([A-Za-z0-9][A-Za-z0-9._\-]*(?::[0-9]+)?(?:\/[A-Za-z0-9._\-]+)*(?::[A-Za-z0-9._\-]+)?)@sha256:([0-9a-f]{64})$/.exec(ref);
+    if (!match || /\s/.test(value) || value.includes("${{"))
+      throw new Error(`line ${line}: ${label} image ${value} is not pinned to a lowercase sha256 digest`);
+  }
+  function dockerActionImage(value: string, line: number): void {
+    if (value === "Dockerfile" || value.startsWith("./") || value.endsWith("/Dockerfile")) {
+      if (value.split("/").some(part => part === ".."))
+        throw new Error(`line ${line}: docker action image escapes the repository`);
+      return;
+    }
+    pinnedImage(value, line, "docker action");
+  }
+  let pins = 0;
+  if (action) {
+    const runs = field(tree, "runs");
+    if (!runs || runs.kind !== "map") throw new Error("action runs must be a mapping");
+    const using = field(runs, "using");
+    if (!using || using.kind !== "scalar")
+      throw new Error("unsupported action type");
+    if (using.value === "docker") {
+      if (field(runs, "steps")) throw new Error("docker action must not declare steps");
+      const image = field(runs, "image");
+      if (!image || image.kind !== "scalar" || !image.value.trim())
+        throw new Error("docker action requires a scalar image");
+      dockerActionImage(image.value, image.line);
+      if (image.value !== "Dockerfile" && !image.value.startsWith("./") &&
+          !image.value.endsWith("/Dockerfile")) pins++;
+    } else if (using.value === "composite") {
+      steps(field(runs, "steps"));
+      const actionSteps = field(runs, "steps")!;
+      if (!actionSteps.items.length) throw new Error("composite steps must be nonempty");
+      for (const step of actionSteps.items) {
+        const run = field(step, "run"), stepUses = field(step, "uses"), shell = field(step, "shell");
+        if (!!run === !!stepUses || run && (run.kind !== "scalar" || !run.value.trim() ||
+            !shell || shell.kind !== "scalar" || !shell.value.trim()) ||
+            stepUses && (stepUses.kind !== "scalar" || !stepUses.value.trim()))
+          throw new Error("composite step requires uses or run with shell");
+      }
+    } else {
+      throw new Error("unsupported action type");
+    }
+  } else {
+    const on = field(tree, "on");
+    if (!on || on.kind === "scalar" && !on.value.trim() ||
+        on.kind === "map" && !on.entries.length || on.kind === "seq" && !on.items.length)
+      throw new Error("workflow on must be nonempty");
+    const events = on.kind === "scalar" ? [on.value] :
+      on.kind === "map" ? on.entries.map(entry => entry.key) :
+        on.items.map(item => {
+          if (item.kind !== "scalar") throw new Error("workflow on sequence must contain event strings");
+          return item.value;
+        });
+    for (const event of events)
+      if (!workflowEvents.has(event)) throw new Error(`unsupported workflow event: ${event}`);
+    const jobs = field(tree, "jobs");
+    if (!jobs || jobs.kind !== "map" || !jobs.entries.length) throw new Error("workflow jobs must be a nonempty mapping");
+    for (const entry of jobs.entries) {
+      if (entry.value.kind !== "map") throw new Error("job must be a mapping");
+      const uses = field(entry.value, "uses");
+      const jobSteps = field(entry.value, "steps");
+      if (uses) {
+        // Reusable-workflow jobs accept only the documented keywords; an
+        // allowlist (not a denylist) keeps env, timeouts and runners out.
+        const reusableFields = new Set([
+          "name", "uses", "with", "secrets", "needs", "if",
+          "permissions", "strategy", "concurrency",
+        ]);
+        const stray = entry.value.entries.find(item => !reusableFields.has(item.key));
+        if (uses.kind !== "scalar" || stray)
+          throw new Error(`reusable job must have scalar uses and only allowed fields` +
+            (stray ? ` (found ${stray.key})` : ""));
+      } else {
+        const runner = field(entry.value, "runs-on");
+        const validRunnerObject = runner?.kind === "map" && runner.entries.length > 0 &&
+          runner.entries.every(item => {
+            if (item.key === "group") return item.value.kind === "scalar" && !!item.value.value.trim();
+            if (item.key === "labels") return item.value.kind === "scalar" && !!item.value.value.trim() ||
+              item.value.kind === "seq" && item.value.items.length > 0 &&
+                item.value.items.every(label => label.kind === "scalar" && !!label.value.trim());
+            return false;
+          });
+        if (!runner || !(runner.kind === "scalar" && !!runner.value.trim()) &&
+            !(runner.kind === "seq" && runner.items.length > 0 && runner.items.every(item => item.kind === "scalar" && !!item.value.trim())) &&
+            !validRunnerObject)
+          throw new Error("ordinary job requires a valid runs-on");
+        steps(jobSteps);
+        if (!jobSteps!.items.length) throw new Error("steps must be nonempty");
+        for (const step of jobSteps!.items) {
+          const run = field(step, "run"), stepUses = field(step, "uses");
+          if (!!run === !!stepUses || run && (run.kind !== "scalar" || !run.value.trim()) ||
+              stepUses && (stepUses.kind !== "scalar" || !stepUses.value.trim()))
+            throw new Error("each step requires exactly one nonempty run or uses");
+        }
+      }
+    }
+  }
+  function walk(node: Node, path: string[]): void {
+    if (node.kind === "scalar") { checkExpressions(node.value, path, action); return; }
+    if (node.kind === "seq") { for (const item of node.items) walk(item, [...path, "*"]); return; }
+    for (const entry of node.entries) {
+      const next = [...path, entry.key];
+      if (entry.key.includes("${{")) throw new Error("expressions in mapping keys are unsupported");
+      if (entry.key === "uses") {
+        const valid = action
+          ? path.length === 3 && path[0] === "runs" && path[1] === "steps" && path[2] === "*"
+          : (path.length === 2 && path[0] === "jobs") ||
+            (path.length === 4 && path[0] === "jobs" && path[2] === "steps" && path[3] === "*");
+        if (!valid || entry.value.kind !== "scalar") throw new Error(`line ${entry.line}: uses in unsupported position`);
+        const { value, comment } = entry.value;
+        // `$` also matches before a terminal newline, so an escaped `\n` in
+        // a quoted reference could otherwise slip past the anchored pins.
+        if (/\s/.test(value)) throw new Error(`line ${entry.line}: uses reference contains whitespace`);
+        if (value.startsWith("./")) local(value);
+        else if (value.startsWith("docker://")) {
+          if (!/^docker:\/\/[^\s@]+@sha256:[0-9a-f]{64}$/.test(value)) throw new Error(`line ${entry.line}: invalid Docker digest`);
+          pins++;
+        } else {
+          if (!external.test(value) ||
+              !/(?:\b(?:v\d+(?:\.\d+)*(?:[-+][\w.-]+)?|\d+\.\d+(?:\.\d+)*(?:[-+][\w.-]+)?|main|master|dev|refs\/[\w./-]+)\b|\b(?:tag|branch|release|ref)\s*[:=]\s*[\w./-]+)/i.test(comment))
+            throw new Error(`line ${entry.line}: external uses needs a SHA and meaningful ref comment`);
+          pins++;
+        }
+      }
+      if (!action && entry.key === "container" && path.length === 2 && path[0] === "jobs") {
+        if (entry.value.kind === "scalar") {
+          pinnedImage(entry.value.value, entry.line, "container");
+        } else if (entry.value.kind === "map") {
+          if (!entry.value.entries.some(item => item.key === "image"))
+            throw new Error(`line ${entry.line}: container mapping requires an image`);
+        } else {
+          throw new Error(`line ${entry.line}: container must be a scalar image or a mapping with image`);
+        }
+      }
+      if (!action && entry.key === "services" && path.length === 2 && path[0] === "jobs") {
+        if (entry.value.kind !== "map" || !entry.value.entries.length)
+          throw new Error(`line ${entry.line}: services must be a nonempty mapping`);
+        for (const service of entry.value.entries) {
+          if (service.value.kind !== "map" ||
+              !service.value.entries.some(item => item.key === "image"))
+            throw new Error(`line ${service.line}: service ${service.key} must be a mapping with an image`);
+        }
+      }
+      if (!action && entry.key === "image" &&
+          ((path.length === 3 && path[0] === "jobs" && path[2] === "container") ||
+           (path.length === 4 && path[0] === "jobs" && path[2] === "services"))) {
+        if (entry.value.kind !== "scalar")
+          throw new Error(`line ${entry.line}: image must be a scalar`);
+        pinnedImage(entry.value.value, entry.line, "container/service");
+      }
+      walk(entry.value, next);
+    }
+  }
+  walk(tree, []);
+  return pins;
+}
+
+function main(): number {
+  const files: string[] = [];
+  const custom = process.env.ACTION_PINS_DIR;
+  if (custom) collect(custom, path => /\.ya?ml$/.test(path), files);
+  else {
+    if (lstatSync(".github").isSymbolicLink()) throw new Error("symlink in YAML directory");
+    collect(".github/workflows", path => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(path), files);
+    if (!files.length) throw new Error("no workflow files");
+    collect(".github/actions", path => /\/action\.ya?ml$/.test(path), files);
+  }
+  if (!files.length) throw new Error("no YAML files");
+  let pins = 0, errors = 0;
+  for (const file of files) {
+    try { pins += checkFile(file); }
+    catch (error) {
+      errors++;
+      console.error(`::error::${basename(file)}: ${error instanceof Error ? error.message : "invalid document"}`);
+    }
+  }
+  if (!pins) { errors++; console.error("::error::no external pins checked"); }
+  console.log(`checked ${files.length} files, ${pins} third-party pins, ${errors} problems`);
+  return errors ? 1 : 0;
+}
+
+try { process.exitCode = main(); }
+catch (error) {
+  console.error("::error::checker failed to read or validate YAML directories");
+  process.exitCode = 1;
 }

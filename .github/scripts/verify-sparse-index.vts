@@ -1,0 +1,46 @@
+// Verify registry provenance against the locally packaged, clean-tag archive.
+import { readFileSync } from "node:fs";
+import process from "node:process";
+
+try {
+  const { INDEX_PATH, PACKAGE, VERSION, CHECKSUM, SPARSE_HTTP_STATUS } = process.env;
+  if (!INDEX_PATH || !PACKAGE || !VERSION || !CHECKSUM || !/^[0-9a-f]{64}$/.test(CHECKSUM))
+    throw new Error("INDEX_PATH, PACKAGE, VERSION and a lowercase SHA-256 CHECKSUM are required");
+  const semverRe = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+  if (!VERSION || semverRe.exec(VERSION)?.[0] !== VERSION)
+    throw new Error(`requested VERSION ${VERSION ?? "(missing)"} is not strict SemVer`);
+  if (SPARSE_HTTP_STATUS !== "200" && SPARSE_HTTP_STATUS !== "404")
+    throw new Error(`unexpected sparse-index HTTP status ${SPARSE_HTTP_STATUS ?? "(missing)"}`);
+  if (SPARSE_HTTP_STATUS === "404") {
+    if (process.env.INDEX_ALLOW_ABSENT === "1") process.exit(3);
+    throw new Error("sparse-index entry is absent");
+  }
+  const entries = readFileSync(INDEX_PATH, "utf8").split(/\r\n|[\r\n]/).filter(line => line.trim())
+    .map((line, index) => {
+      let value: unknown;
+      try { value = JSON.parse(line); } catch { throw new Error(`invalid sparse-index JSON on line ${index + 1}`); }
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`invalid sparse-index record on line ${index + 1}`);
+      const entry = value as Record<string, unknown>;
+      if (typeof entry.name !== "string" || typeof entry.vers !== "string" || !entry.vers ||
+          typeof entry.yanked !== "boolean" || typeof entry.cksum !== "string" ||
+          !/^[0-9a-f]{64}$/.test(entry.cksum))
+        throw new Error(`invalid sparse-index record shape on line ${index + 1}`);
+      const semver = semverRe.exec(entry.vers);
+      if (!semver || semver[0] !== entry.vers)
+        throw new Error(`invalid sparse-index SemVer on line ${index + 1}`);
+      if (entry.name !== PACKAGE) throw new Error(`unexpected sparse-index package on line ${index + 1}`);
+      return entry;
+    });
+  const records = entries.filter(entry => entry.vers === VERSION);
+  if (entries.length === 0) throw new Error("empty sparse-index HTTP 200 response");
+  if (records.length === 0 && SPARSE_HTTP_STATUS === "200" && process.env.INDEX_ALLOW_ABSENT === "1")
+    process.exit(3);
+  if (records.length !== 1) throw new Error(`${PACKAGE} ${VERSION}: expected exactly one sparse-index version record`);
+  const record = records[0];
+  if (record.name !== PACKAGE || record.yanked !== false || record.cksum !== CHECKSUM)
+    throw new Error(`${PACKAGE} ${VERSION}: sparse-index provenance failed (name, yanked status or checksum mismatch)`);
+  console.log(CHECKSUM);
+} catch (error) {
+  console.error(`::error::${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
+}

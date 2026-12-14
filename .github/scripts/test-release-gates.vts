@@ -1,0 +1,776 @@
+// Offline subprocess fixtures exercise the actual release entrypoints, never uploads.
+// Single package: vaelx-laravel-resilience. Metadata fixtures use the pure
+// validatePackageMetadata export plus a stub `cargo` on PATH for subprocess
+// tests (production code never reads METADATA_PATH).
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  rmSync, symlinkSync, writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve, sep } from "node:path";
+import process from "node:process";
+import { execSync } from "vael:exec";
+import { mapGet, parseYaml, scalarValue, seqItems, type Node } from "./lib/yaml12.vts";
+import { validatePackageMetadata } from "./lib/package-metadata.vts";
+
+const root = resolve(".");
+// Fall back outside the repo when TMPDIR/RUNNER_TEMP are unset; never create
+// fixtures inside the checkout. VaelJS cannot write to this host's tmpfs, so
+// probe each candidate with a real write and use the first that works.
+function writableTemp(): string {
+  const configured = process.env.TMPDIR || process.env.RUNNER_TEMP;
+  if (configured) return resolve(configured);
+  const candidates = [tmpdir(), "/tmp/opencode", join(homedir(), ".cache")];
+  for (const candidate of candidates) {
+    try {
+      mkdirSync(candidate, { recursive: true });
+      const probe = mkdtempSync(join(resolve(candidate), "release-gates-probe-"));
+      writeFileSync(join(probe, "probe.txt"), "ok");
+      rmSync(probe, { recursive: true, force: true });
+      return resolve(candidate);
+    } catch { /* try the next location outside the repository */ }
+  }
+  throw new Error("no writable temporary directory outside the repository");
+}
+const baseTemp = writableTemp();
+mkdirSync(baseTemp, { recursive: true });
+const dir = mkdtempSync(join(baseTemp, "release-gates-"));
+if (dir.startsWith(root + sep)) throw new Error("fixture temp must be outside the repository");
+const yaml = join(dir, "yaml");
+mkdirSync(yaml);
+let count = 0;
+function command(args: string[], env: Record<string, string> = {}, cwd = root) {
+  return execSync(args, { cwd, env: { TMPDIR: baseTemp, CARGO_BUILD_JOBS: "2", ...env }, stdout: "piped", stderr: "piped" });
+}
+function check(label: string, args: string[], expected: number, env: Record<string, string> = {}, cwd = root): void {
+  const result = command(args, env, cwd);
+  if (result.code !== expected)
+    throw new Error(`${label}: expected ${expected}, got ${result.code}\n${result.text()}${result.errorText()}`);
+  count++;
+}
+function expectThrow(label: string, fn: () => unknown): void {
+  let threw = false;
+  try { fn(); } catch { threw = true; }
+  if (!threw) throw new Error(`${label}: expected validatePackageMetadata to throw`);
+  count++;
+}
+
+const sha = "a".repeat(40);
+const digestB = "b".repeat(64), digestC = "c".repeat(64), digestD = "d".repeat(64);
+const pin = `- uses: actions/checkout@${sha} # v7`;
+function fixture(label: string, text: string, expected = 1): void {
+  writeFileSync(join(yaml, "fixture.yml"), text);
+  check(label, ["vjs", ".github/scripts/check-action-pins.vts"], expected, { ACTION_PINS_DIR: yaml });
+}
+const workflow = (steps: string, jobExtra = "") => `name: fixture
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+${jobExtra}    steps:
+${steps.split("\n").map(line => `      ${line}`).join("\n")}
+`;
+
+// ---------------------------------------------------------------------------
+// Pure release-workflow policy validation over the YAML AST. This function
+// takes only a parsed tree: it reads no files and runs no subprocesses, so
+// string and AST mutations below can prove each rule is load-bearing.
+// ---------------------------------------------------------------------------
+const STRICT_GUARD = "github.event_name=='push'&&startsWith(github.ref,'refs/tags/v')";
+function canonGuard(value: string): string {
+  return value.replace(/"/g, "'").replace(/\s+/g, "");
+}
+function envRecord(node: Node | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (node?.kind === "map")
+    for (const entry of node.entries) {
+      const v = scalarValue(entry.value);
+      if (v !== undefined) out[entry.key] = v;
+    }
+  return out;
+}
+function needsList(job: Node): string[] {
+  const needs = mapGet(job, "needs");
+  if (!needs) return [];
+  if (needs.kind === "scalar") return needs.value.split(",").map(s => s.trim()).filter(Boolean);
+  return seqItems(needs).map(item => scalarValue(item) ?? "").filter(Boolean);
+}
+function runLines(job: Node): { step: Node; text: string }[] {
+  return seqItems(mapGet(job, "steps")).map(step => ({ step, text: scalarValue(mapGet(step, "run")) ?? "" }));
+}
+function isPublishInvocation(line: string): boolean {
+  const t = line.trim();
+  if (!t || t.startsWith("#") || t.startsWith("echo ")) return false;
+  return /(?:^|[\s;|&("]|\$\()cargo\s+publish\b/.test(t) && !t.includes("::error::cargo publish");
+}
+function isRealPublishLine(line: string): boolean {
+  return isPublishInvocation(line) && !line.includes("--dry-run");
+}
+function validateReleasePolicy(tree: Node): string[] {
+  const errors: string[] = [];
+  const err = (m: string) => errors.push(m);
+  if (tree.kind !== "map") return ["release workflow root must be a mapping"];
+  const topPerms = mapGet(tree, "permissions");
+  if (scalarValue(mapGet(topPerms, "contents")) !== "read") err("top-level permissions.contents must be read");
+  if (topPerms?.kind === "map" && topPerms.entries.some(e => e.key === "id-token"))
+    err("top-level permissions must not grant id-token");
+  const on = mapGet(tree, "on");
+  if (on?.kind !== "map") {
+    err("release trigger must be a mapping");
+  } else {
+    const push = mapGet(on, "push");
+    const tags = push ? seqItems(mapGet(push, "tags")).map(i => scalarValue(i)) : [];
+    if (!tags.includes("v*")) err("release trigger must include push tags v*");
+    if (!on.entries.some(e => e.key === "workflow_dispatch")) err("release trigger must include workflow_dispatch");
+  }
+  const jobs = mapGet(tree, "jobs");
+  if (jobs?.kind !== "map") return [...errors, "release jobs must be a mapping"];
+  const ids = jobs.entries.map(e => e.key).sort();
+  if (ids.join(",") !== "check,publish,version")
+    err(`release jobs must be exactly check,publish,version, found ${ids.join(",")}`);
+  const jobOf = (id: string) => jobs.entries.find(e => e.key === id)?.value;
+  for (const entry of jobs.entries) {
+    const id = entry.key, job = entry.value;
+    if (job.kind !== "map") { err(`job ${id} must be a mapping`); continue; }
+    const perms = mapGet(job, "permissions");
+    const idToken = perms ? scalarValue(mapGet(perms, "id-token")) : undefined;
+    if (idToken !== undefined && idToken !== "write") err(`job ${id} id-token must be write when granted`);
+    const lines: string[] = [];
+    for (const r of runLines(job)) for (const line of r.text.split("\n")) lines.push(line);
+    const realPublish = lines.some(isRealPublishLine);
+    const privileged = idToken === "write" || realPublish;
+    if (privileged) {
+      if (id !== "publish") err(`only publish may hold id-token: write or run a real cargo publish (${id} does)`);
+      if (canonGuard(scalarValue(mapGet(job, "if")) ?? "") !== STRICT_GUARD)
+        err(`privileged job ${id} must use the strict push+tag guard`);
+      const needs = needsList(job).sort();
+      if (needs.join(",") !== "check,version") err(`privileged job ${id} must need exactly check and version`);
+    }
+    // Every checkout in the release workflow drops persisted credentials.
+    for (const step of seqItems(mapGet(job, "steps"))) {
+      const uses = scalarValue(mapGet(step, "uses")) ?? "";
+      if (uses.startsWith("actions/checkout@")) {
+        if (scalarValue(mapGet(mapGet(step, "with"), "persist-credentials")) !== "false")
+          err(`job ${id} checkout must set persist-credentials: false`);
+      }
+      if (uses === "./.github/actions/setup-rust" && id === "publish") {
+        if (scalarValue(mapGet(mapGet(step, "with"), "cache")) !== "false")
+          err("publish setup-rust must set cache: \"false\"");
+      }
+    }
+  }
+  // check job: dry-run only, gated by deny + audit, locked, color never.
+  const checkJob = jobOf("check");
+  if (checkJob?.kind === "map") {
+    if (mapGet(checkJob, "if")) err("check job must run on every trigger (no if guard)");
+    const texts = runLines(checkJob);
+    const all = texts.map(t => t.text).join("\n");
+    if (mapGet(mapGet(checkJob, "permissions"), "id-token")) err("check job must not grant id-token");
+    if (!/cargo\s+deny\b[^\n]*\bcheck\b/.test(all) || !/cargo\s+deny\b[^\n]*--locked/.test(all))
+      err("check job must run locked cargo deny check");
+    if (!/cargo\s+audit\b/.test(all)) err("check job must run cargo audit");
+    if (!/cargo\s+audit\b[^\n]*--deny\s+yanked/.test(all)) err("check job must run cargo audit --deny yanked");
+    if (!/cargo\s+fmt\b/.test(all)) err("check job must run cargo fmt");
+    if (!/cargo\s+clippy\b/.test(all)) err("check job must run cargo clippy");
+    if (!/cargo\s+test\b/.test(all)) err("check job must run cargo test");
+    const dry = texts.filter(t => t.text.includes("cargo publish") && t.text.includes("--dry-run"));
+    if (!dry.length) err("check job must include a cargo publish --dry-run");
+    for (const t of dry) {
+      if (!t.text.includes("--locked")) err("check dry-run must use --locked");
+      const stepEnv = envRecord(mapGet(t.step, "env"));
+      const jobEnv = envRecord(mapGet(checkJob, "env"));
+      if ((stepEnv.CARGO_TERM_COLOR ?? jobEnv.CARGO_TERM_COLOR) !== "never")
+        err("check dry-run must set CARGO_TERM_COLOR=never");
+    }
+  } else err("missing check job");
+  // version job: annotated tag at GITHUB_SHA, on dev lineage, fetch-depth 0,
+  // pinned Rust setup, publishes the raw version output.
+  const versionJob = jobOf("version");
+  if (versionJob?.kind === "map") {
+    if (canonGuard(scalarValue(mapGet(versionJob, "if")) ?? "") !== STRICT_GUARD)
+      err("version job must use the strict push+tag guard");
+    if (scalarValue(mapGet(mapGet(versionJob, "outputs"), "version")) !== "${{ steps.tag.outputs.version }}")
+      err("version job must output steps.tag.outputs.version");
+    const steps = seqItems(mapGet(versionJob, "steps"));
+    const checkout = steps.find(s => (scalarValue(mapGet(s, "uses")) ?? "").startsWith("actions/checkout@"));
+    if (!checkout) err("version job must check out");
+    else if (scalarValue(mapGet(mapGet(checkout, "with"), "fetch-depth")) !== "0")
+      err("version job checkout must set fetch-depth: 0");
+    if (!steps.some(s => scalarValue(mapGet(s, "uses")) === "./.github/actions/setup-rust"))
+      err("version job must use the pinned local setup-rust action");
+    const lineage = steps.filter(s => (scalarValue(mapGet(s, "run")) ?? "").includes("git merge-base --is-ancestor"));
+    if (!lineage.length) err("version job must verify dev ancestry");
+    for (const step of lineage) {
+      const run = scalarValue(mapGet(step, "run")) ?? "";
+      if (!run.includes("git fetch --no-tags origin dev")) err("version lineage step must fetch origin dev");
+      if (!run.includes("origin/dev")) err("version lineage step must test ancestry against origin/dev");
+      if (!run.includes("git cat-file -t") || !run.includes("refs/tags/$TAG"))
+        err("version job must check the tag object type with git cat-file -t");
+      if (!run.includes('"$tag_type" != "tag"')) err("version job must require an annotated tag (type tag)");
+      if (!run.includes('refs/tags/$TAG^{commit}')) err("version job must peel refs/tags/$TAG^{commit}");
+      if (!run.includes('"$tagged_commit" != "$GITHUB_SHA"'))
+        err("version job must require the peeled tag commit to equal GITHUB_SHA");
+      if (envRecord(mapGet(step, "env")).TAG !== "${{ github.ref_name }}")
+        err("version lineage step must receive TAG from github.ref_name");
+    }
+    const tagStep = steps.find(s => scalarValue(mapGet(s, "id")) === "tag");
+    if (!tagStep) err("version job must have a step with id tag");
+    else {
+      if (!(scalarValue(mapGet(tagStep, "run")) ?? "").includes("check-release-tag.vts"))
+        err("version tag step must run check-release-tag.vts");
+      if (envRecord(mapGet(tagStep, "env")).TAG !== "${{ github.ref_name }}")
+        err("version tag step must receive TAG from github.ref_name");
+    }
+  } else err("missing version job");
+  // publish job: OIDC only here, no environment, cache off, locked + color
+  // never, exactly one real publish, no dry-run.
+  const publishJob = jobOf("publish");
+  if (publishJob?.kind === "map") {
+    if (canonGuard(scalarValue(mapGet(publishJob, "if")) ?? "") !== STRICT_GUARD)
+      err("publish job must use the strict push+tag guard");
+    if (needsList(publishJob).sort().join(",") !== "check,version")
+      err("publish job must need check and version");
+    if (mapGet(publishJob, "environment")) err("publish job must not set a GitHub environment");
+    if (scalarValue(mapGet(mapGet(publishJob, "permissions"), "id-token")) !== "write")
+      err("publish job must grant id-token: write");
+    if (scalarValue(mapGet(mapGet(publishJob, "permissions"), "contents")) !== "read")
+      err("publish job permissions.contents must be read");
+    if (envRecord(mapGet(publishJob, "env")).CARGO_TERM_COLOR !== "never")
+      err("publish job must set CARGO_TERM_COLOR=never");
+    const steps = seqItems(mapGet(publishJob, "steps"));
+    if (!steps.some(s => scalarValue(mapGet(s, "uses")) === "./.github/actions/setup-rust"))
+      err("publish job must use the pinned local setup-rust action");
+    const authIdx = steps.findIndex(s => (scalarValue(mapGet(s, "uses")) ?? "").startsWith("rust-lang/crates-io-auth-action@"));
+    if (authIdx < 0) err("publish job must exchange OIDC via crates-io-auth-action");
+    let real = 0, dry = 0;
+    steps.forEach((step, idx) => {
+      const run = scalarValue(mapGet(step, "run")) ?? "";
+      for (const line of run.split("\n")) {
+        if (isPublishInvocation(line)) {
+          if (line.includes("--dry-run")) dry++;
+          else {
+            real++;
+            if (idx < authIdx) err("real cargo publish must come after the OIDC auth step");
+            if (!line.includes("--locked")) err("real cargo publish must use --locked");
+            if (!line.includes("--no-verify")) err("real cargo publish must use --no-verify");
+            if (!line.includes("CARGO_TERM_COLOR=never")) err("real cargo publish must set CARGO_TERM_COLOR=never");
+          }
+        }
+        if (/cargo\s+package\b/.test(line)) {
+          if (!line.includes("--locked")) err("publish-job cargo package must use --locked");
+          if (!line.includes("--no-verify")) err("publish-job cargo package must use --no-verify");
+          if (!line.includes("CARGO_TERM_COLOR=never")) err("publish-job cargo package must set CARGO_TERM_COLOR=never");
+        }
+      }
+    });
+    if (real !== 1) err(`publish job must contain exactly one real cargo publish, found ${real}`);
+    if (dry !== 0) err("publish job must not contain a dry-run publish");
+  } else err("missing publish job");
+  return errors;
+}
+
+try {
+  // --- Real repo pin census (AST walk, portable) ---------------------------
+  check("real repo pins", ["vjs", ".github/scripts/check-action-pins.vts"], 0);
+  const realFiles: string[] = [];
+  for (const name of readdirSync(join(root, ".github/workflows")).sort())
+    if (/\.ya?ml$/.test(name)) realFiles.push(join(root, ".github/workflows", name));
+  for (const name of readdirSync(join(root, ".github/actions")).sort())
+    if (existsSync(join(root, ".github/actions", name, "action.yml")))
+      realFiles.push(join(root, ".github/actions", name, "action.yml"));
+  if (realFiles.length !== 6) throw new Error(`expected six real workflow/composite YAML files, got ${realFiles.length}`);
+  let realPins = 0;
+  const countUses = (node: Node): void => {
+    if (node.kind === "scalar") return;
+    if (node.kind === "seq") { node.items.forEach(countUses); return; }
+    for (const e of node.entries) {
+      if (e.key === "uses" && e.value.kind === "scalar") {
+        const v = e.value.value;
+        if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$/.test(v) ||
+            /^docker:\/\/[^\s@]+@sha256:[0-9a-f]{64}$/.test(v)) realPins++;
+      }
+      countUses(e.value);
+    }
+  };
+  for (const f of realFiles) countUses(parseYaml(readFileSync(f, "utf8")));
+  if (realPins !== 11) throw new Error(`expected 11 real external action references, got ${realPins}`);
+  count++;
+
+  // --- YAML 1.2 / pin fixtures (adapted from the db gate suite) ------------
+  fixture("ordinary quoted keys, scalar run, reusable jobs and local action", `name: "quoted title"
+on:
+  workflow_call:
+jobs:
+  build:
+    uses: neotales/rs-vaelx-laravel-resilience/.github/workflows/reusable.yml@${sha} # ref: release-branch
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: ./.github/actions/setup-vjs
+      - uses: actions/checkout@${sha} # v7
+      - run: "echo: harmless"
+`, 0);
+  const valid = workflow(pin);
+  fixture("valid workflow control", valid, 0);
+  fixture("missing trigger", valid.replace("on: push\n", ""));
+  fixture("unknown scalar trigger", valid.replace("on: push", "on: bogus_event"));
+  fixture("PR conversation comment trigger rejected", valid.replace("on: push", "on: pull_request_comment"));
+  fixture("image version mapping trigger accepted", valid.replace("on: push", "on:\n  image_version:"), 0);
+  fixture("unknown sequence trigger", valid.replace("on: push", "on: [push, bogus_event]"));
+  fixture("unknown mapping trigger", valid.replace("on: push", "on:\n  push:\n  bogus_event:"));
+  fixture("valid sequence triggers", valid.replace("on: push", "on: [push, workflow_dispatch]"), 0);
+  fixture("non-string sequence trigger", valid.replace("on: push", "on:\n  - push\n  - bogus_event: invalid"));
+  fixture("reusable job with runs-on", valid +
+    `  call:\n    uses: owner/repo/.github/workflows/build.yml@${sha} # v1\n    runs-on: ubuntu-latest\n`);
+  fixture("reusable job with steps", valid +
+    `  call:\n    uses: owner/repo/.github/workflows/build.yml@${sha} # v1\n    steps:\n      - run: echo invalid\n`);
+  fixture("reusable job with container", valid +
+    `  call:\n    uses: owner/repo/.github/workflows/build.yml@${sha} # v1\n    container: img@sha256:${digestB}\n`);
+  fixture("reusable job with env rejected", valid +
+    `  call:\n    uses: owner/repo/.github/workflows/build.yml@${sha} # v1\n    env:\n      TOKEN: x\n`);
+  fixture("reusable job with timeout rejected", valid +
+    `  call:\n    uses: owner/repo/.github/workflows/build.yml@${sha} # v1\n    timeout-minutes: 5\n`);
+  fixture("reusable job allowed fields accepted", valid +
+    `  call:\n    name: call\n    uses: owner/repo/.github/workflows/build.yml@${sha} # v1\n    needs: [build]\n    if: github.ref == 'refs/tags/v1'\n    concurrency: call\n    with:\n      flag: "true"\n    secrets:\n      token: \${{ secrets.TOKEN }}\n`, 0);
+  fixture("docker uses escaped trailing newline rejected",
+    workflow(`${pin}\n- uses: "docker://image@sha256:${digestB}\\n"`));
+  fixture("external uses escaped trailing newline rejected",
+    workflow(`${pin}\n- uses: "actions/cache@${sha}\\n" # v4`));
+  fixture("missing runner", valid.replace("    runs-on: ubuntu-latest\n", ""));
+  fixture("group-only runner", valid.replace("runs-on: ubuntu-latest", "runs-on:\n      group: hosted"), 0);
+  fixture("labels-only runner scalar", valid.replace("runs-on: ubuntu-latest", "runs-on:\n      labels: linux"), 0);
+  fixture("labels-only runner sequence", valid.replace("runs-on: ubuntu-latest", "runs-on:\n      labels: [linux, x64]"), 0);
+  fixture("group and labels runner", valid.replace("runs-on: ubuntu-latest",
+    "runs-on:\n      group: hosted\n      labels: [linux, x64]"), 0);
+  fixture("top-level runner sequence", valid.replace("runs-on: ubuntu-latest", "runs-on: [linux, x64]"), 0);
+  // Flow mappings are real YAML: parse them, then validate their contents.
+  fixture("flow-map runner group and labels", valid.replace("runs-on: ubuntu-latest",
+    "runs-on: {group: hosted, labels: [linux, x64]}"), 0);
+  fixture("flow-map runner quoted keys", valid.replace("runs-on: ubuntu-latest",
+    "runs-on: {\"group\": 'hosted', labels: [linux, x64]}"), 0);
+  fixture("flow-map duplicate key rejected", valid.replace("runs-on: ubuntu-latest",
+    "runs-on: {group: hosted, group: other}"));
+  fixture("flow-map unknown runner key rejected", valid.replace("runs-on: ubuntu-latest",
+    "runs-on: {other: linux}"));
+  fixture("flow-map empty group rejected", valid.replace("runs-on: ubuntu-latest",
+    "runs-on: {group: ''}"));
+  fixture("unbalanced flow mapping rejected", valid.replace("runs-on: ubuntu-latest",
+    "runs-on: {group: hosted"));
+  for (const [label, runner] of [
+    ["empty group", "group: ''"], ["empty labels scalar", "labels: ''"],
+    ["empty labels sequence", "labels: []"], ["malformed labels sequence", "labels: [linux, '']"],
+    ["empty group with labels", "group: ''\n      labels: linux"], ["unknown runner key", "other: linux"],
+  ] as const)
+    fixture(`invalid runner object ${label}`, valid.replace("runs-on: ubuntu-latest", `runs-on:\n      ${runner}`));
+  fixture("empty steps", valid.replace(`    steps:\n      ${pin}`, `    steps: []\n    # retained pin elsewhere\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      ${pin}`));
+  fixture("step neither run nor uses", workflow(`- name: empty\n- ${pin.slice(2)}`));
+  fixture("step both run and uses", workflow(`- run: echo hi\n  uses: actions/checkout@${sha} # v7\n- ${pin.slice(2)}`));
+  fixture("empty run", workflow(`- run: ''\n- ${pin.slice(2)}`));
+  fixture("empty uses", workflow(`- uses: ''\n- ${pin.slice(2)}`));
+  fixture("quoted uses", workflow(`- "uses": "actions/checkout@${sha}" # v7`), 0);
+  fixture("block scalar and quoted hash", workflow(`- run: |-\n    echo "uses: fake@v1 # harmless"\n${pin}`), 0);
+  fixture("CRLF", valid.replace(/\n/g, "\r\n"), 0);
+  fixture("job secrets and github runner contexts allowed", valid.replace("    runs-on: ubuntu-latest",
+    "    runs-on: ${{ github.event.inputs.runner }}\n    env:\n      TOKEN: ${{ secrets.TOKEN }}"), 0);
+  fixture("strict Docker and local", workflow(`${pin}\n- uses: docker://image@sha256:${digestB}\n- uses: ./.github/actions/setup-vjs`), 0);
+  const invalidUses = [
+    "actions/cache@v4", `actions/cache@${sha}`, "${{ inputs.action }}",
+    "docker://image@sha256:abc", `docker://image@sha256:${digestB}suffix`,
+    `docker://image@sha256:${"B".repeat(64)}`, "docker://image", "docker://image:latest",
+    "./../escape", "./safe/../escape", "../outside", "./nonexistent-action",
+  ];
+  for (const value of invalidUses)
+    fixture(`invalid use ${value}`, workflow(`${pin}\n- uses: ${value}`));
+  fixture("meaningless comment", workflow(`- uses: actions/checkout@${sha} # x`));
+  fixture("comment inside quoted reference", workflow(`- uses: "actions/checkout@${sha} # v7"`));
+  fixture("duplicate root", `name: duplicate\n${valid}`);
+  fixture("duplicate jobs", valid + `  build:\n    runs-on: ubuntu-latest\n    steps:\n      ${pin}\n`);
+  fixture("duplicate job key", valid.replace("    runs-on: ubuntu-latest", "    runs-on: ubuntu-latest\n    runs-on: ubuntu-24.04"));
+  fixture("duplicate step key", workflow(`${pin}\n  uses: actions/cache@${sha} # v4`));
+  fixture("malformed indentation", valid.replace("    steps:", "     steps:"));
+  fixture("secrets disallowed in job if", valid.replace("    runs-on:", "    if: \${{ secrets.TOKEN }}\n    runs-on:"));
+  fixture("secrets disallowed in runs-on", valid.replace("ubuntu-latest", "\${{ secrets.RUNNER }}"));
+  fixture("jobs env runner.temp unavailable", valid.replace("  build:", "  check:").replace(
+    "    runs-on:", "    env:\n      TMPDIR: \${{ runner.temp }}\n    runs-on:"));
+  fixture("runner temp available in step env", workflow(`${pin}\n  env:\n    TMPDIR: \${{ runner.temp }}`), 0);
+  fixture("secrets disallowed in job name", valid.replace("    runs-on:", "    name: \${{ secrets.TOKEN }}\n    runs-on:"));
+  fixture("secrets disallowed in trigger", valid.replace("on: push", "on:\n  workflow_dispatch:\n    inputs:\n      token:\n        default: \${{ secrets.TOKEN }}"));
+  fixture("anchor rejected", valid.replace("name: fixture", "name: &fixture fixture"));
+  fixture("alias rejected", valid.replace("name: fixture", "name: *fixture"));
+  fixture("merge key rejected", valid.replace("    runs-on:", "    <<: merged\n    runs-on:"));
+  fixture("multiple documents rejected", `${valid}---\n${valid}`);
+  fixture("tab indentation rejected", valid.replace("    runs-on:", "\truns-on:"));
+  fixture("scalar jobs rejected", valid.replace(/jobs:[\s\S]*$/, "jobs: invalid\n"));
+  fixture("scalar steps rejected", valid.replace(/    steps:[\s\S]*$/, "    steps: invalid\n"));
+  fixture("scalar step rejected", valid.replace(`      ${pin}`, `      - invalid\n      ${pin}`));
+  fixture("malformed block indentation rejected", workflow(`- run: |\n  echo broken\n${pin}`));
+  fixture("malformed expression addition", valid.replace("    runs-on:", "    if: \${{ github.ref + }}\n    runs-on:"));
+  fixture("malformed trailing boolean operator", valid.replace("    runs-on:", "    if: \${{ github.ref && }}\n    runs-on:"));
+  fixture("valid boolean expression", valid.replace("    runs-on:", "    if: \${{ github.ref == 'refs/heads/dev' && success() }}\n    runs-on:"), 0);
+  fixture("unpinned reusable workflow", valid + `  call:\n    uses: owner/repo/.github/workflows/build.yml@main\n`);
+  fixture("local actions alone fail", workflow("- uses: ./.github/actions/setup-vjs"));
+  fixture("bare CR cannot hide float", workflow(`${pin}\n- uses: actions/cache@v4`).replace(/\n/g, "\r"));
+
+  // --- Container / service / docker-action image fixtures ------------------
+  const withJobExtra = (extra: string) => workflow(pin, extra);
+  fixture("container scalar digest", withJobExtra(`    container: ghcr.io/owner/image@sha256:${digestB}\n`), 0);
+  fixture("container scalar docker digest", withJobExtra(`    container: docker://alpine@sha256:${digestB}\n`), 0);
+  fixture("container tagged digest", withJobExtra(`    container: ghcr.io/owner/image:v1@sha256:${digestB}\n`), 0);
+  fixture("container mapping digest with ports", withJobExtra(
+    `    container:\n      image: ghcr.io/owner/image@sha256:${digestB}\n      ports: ["8080:8080"]\n      env:\n        MODE: test\n`), 0);
+  fixture("container flow mapping digest", withJobExtra(
+    `    container: {image: "ghcr.io/owner/image@sha256:${digestB}", ports: ["8080:8080"]}\n`), 0);
+  fixture("service mapping digest with ports", withJobExtra(
+    `    services:\n      db:\n        image: docker://postgres@sha256:${digestC}\n        ports: ["5432:5432"]\n`), 0);
+  fixture("service flow mapping digest", withJobExtra(
+    `    services: {db: {image: "postgres@sha256:${digestC}", ports: ["5432:5432"]}}\n`), 0);
+  fixture("container untagged image rejected", withJobExtra(`    container: ubuntu\n`));
+  fixture("container latest rejected", withJobExtra(`    container: ubuntu:latest\n`));
+  fixture("container short digest rejected", withJobExtra(`    container: ubuntu@sha256:abc\n`));
+  fixture("container uppercase digest rejected", withJobExtra(`    container: ubuntu@sha256:${"B".repeat(64)}\n`));
+  fixture("container digest suffix rejected", withJobExtra(`    container: ubuntu@sha256:${digestB}suffix\n`));
+  fixture("container expression image rejected", withJobExtra(`    container: \${{ inputs.image }}\n`));
+  fixture("container mapping without image rejected", withJobExtra(
+    `    container:\n      ports: ["8080:8080"]\n`));
+  fixture("container mapping untagged image rejected", withJobExtra(
+    `    container:\n      image: ubuntu:24.04\n`));
+  fixture("container flow mapping untagged rejected", withJobExtra(`    container: {image: ubuntu:latest}\n`));
+  fixture("service untagged image rejected", withJobExtra(
+    `    services:\n      db:\n        image: postgres:16\n`));
+  fixture("service short digest rejected", withJobExtra(
+    `    services:\n      db:\n        image: postgres@sha256:abc\n`));
+  fixture("service without image rejected", withJobExtra(
+    `    services:\n      db:\n        ports: ["5432:5432"]\n`));
+  fixture("service scalar rejected", withJobExtra(`    services:\n      db: postgres@sha256:${digestC}\n`));
+
+  // Composite and docker actions.
+  writeFileSync(join(yaml, "fixture.yml"), valid);
+  const dockerAction = (image: string) => `name: docker fixture
+description: fixture
+runs:
+  using: docker
+  image: ${image}
+`;
+  writeFileSync(join(yaml, "action.yml"), dockerAction(`docker://alpine@sha256:${digestD}`));
+  check("docker action digest image", ["vjs", ".github/scripts/check-action-pins.vts"], 0, { ACTION_PINS_DIR: yaml });
+  writeFileSync(join(yaml, "action.yml"), dockerAction(`alpine@sha256:${digestD}`));
+  check("docker action bare digest image", ["vjs", ".github/scripts/check-action-pins.vts"], 0, { ACTION_PINS_DIR: yaml });
+  writeFileSync(join(yaml, "action.yml"), dockerAction(`alpine:latest`));
+  check("docker action floating image", ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
+  writeFileSync(join(yaml, "action.yml"), dockerAction(`alpine@sha256:${"D".repeat(64)}`));
+  check("docker action uppercase digest", ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
+  writeFileSync(join(yaml, "action.yml"), `name: docker fixture
+description: fixture
+runs:
+  using: docker
+  image: docker://alpine@sha256:${digestD}
+  steps:
+    - run: echo invalid
+`);
+  check("docker action with steps rejected", ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
+  writeFileSync(join(yaml, "action.yml"), `name: composite fixture\ndescription: fixture\nruns:\n  using: composite\n  steps:\n    - uses: actions/checkout@${sha} # v7\n`);
+  check("composite action", ["vjs", ".github/scripts/check-action-pins.vts"], 0, { ACTION_PINS_DIR: yaml });
+  writeFileSync(join(yaml, "action.yml"), `name: composite fixture\ndescription: fixture\nruns:\n  using: composite\n  steps:\n    - uses: actions/checkout@v4\n`);
+  check("composite floating action", ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
+  writeFileSync(join(yaml, "action.yml"), `name: composite fixture\ndescription: fixture\nruns:\n  using: composite\n  steps:\n    - run: echo valid\n      shell: bash\n    - uses: actions/checkout@${sha} # v7\n`);
+  check("composite run with shell", ["vjs", ".github/scripts/check-action-pins.vts"], 0, { ACTION_PINS_DIR: yaml });
+  for (const [label, step] of [["composite neither", "- name: empty"], ["composite both", `- run: echo hi\n      uses: actions/checkout@${sha} # v7`],
+    ["composite run without shell", "- run: echo hi"]] as const) {
+    writeFileSync(join(yaml, "action.yml"), `name: composite fixture\ndescription: fixture\nruns:\n  using: composite\n  steps:\n    ${step}\n    - uses: actions/checkout@${sha} # v7\n`);
+    check(label, ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
+  }
+  writeFileSync(join(yaml, "action.yml"), `name: composite fixture\ndescription: fixture\nruns:\n  using: composite\n  steps: []\n`);
+  check("composite empty steps", ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
+  rmSync(join(yaml, "fixture.yml"));
+  rmSync(join(yaml, "action.yml"));
+  check("empty YAML directory", ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
+  writeFileSync(join(yaml, "fixture.yml"), workflow("- run: echo no-actions"));
+  check("YAML without references", ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
+  writeFileSync(join(dir, "outside.yml"), `${pin}\n`);
+  symlinkSync(join(dir, "outside.yml"), join(yaml, "escape.yml"));
+  check("YAML directory symlink escape", ["vjs", ".github/scripts/check-action-pins.vts"], 1, { ACTION_PINS_DIR: yaml });
+  rmSync(join(yaml, "escape.yml"));
+
+  // --- Package metadata: pure validator fixtures ---------------------------
+  const goodPkg = () => ({
+    name: "vaelx-laravel-resilience",
+    manifest_path: resolve("Cargo.toml"),
+    version: "0.0.0-alpha.3",
+    rust_version: "1.100",
+  });
+  const goodMeta = () => ({ packages: [goodPkg()] });
+  const validated = validatePackageMetadata(goodMeta());
+  if (validated.name !== "vaelx-laravel-resilience" || validated.version !== "0.0.0-alpha.3" ||
+      validated.rust_version !== "1.100" || validated.manifest_path !== resolve("Cargo.toml"))
+    throw new Error("validatePackageMetadata must return the single root package");
+  count++;
+  for (const version of ["1.0.0", "0.1.0", "1.2.3-rc.1+build.7", "0.0.0-alpha.3"])
+    if (validatePackageMetadata({ packages: [{ ...goodPkg(), version }] }).version !== version)
+      throw new Error(`valid SemVer ${version} rejected`);
+  count++;
+  const badMeta: [string, () => unknown][] = [
+    ["wrong package name", () => ({ packages: [{ ...goodPkg(), name: "vaelx-other" }] })],
+    ["extra package", () => ({ packages: [goodPkg(), goodPkg()] })],
+    ["no packages", () => ({ packages: [] })],
+    ["missing packages", () => ({})],
+    ["null metadata", () => null],
+    ["non-object metadata", () => "nope"],
+    ["wrong manifest path subdir", () => ({ packages: [{ ...goodPkg(), manifest_path: resolve("sub/Cargo.toml") }] })],
+    ["relative manifest path", () => ({ packages: [{ ...goodPkg(), manifest_path: "Cargo.toml" }] })],
+    ["missing manifest path", () => ({ packages: [{ name: "vaelx-laravel-resilience", version: "1.0.0", rust_version: "1.100" }] })],
+    ["wrong msrv", () => ({ packages: [{ ...goodPkg(), rust_version: "1.99" }] })],
+    ["msrv with patch", () => ({ packages: [{ ...goodPkg(), rust_version: "1.100.0" }] })],
+    ["missing msrv", () => ({ packages: [{ name: "vaelx-laravel-resilience", manifest_path: resolve("Cargo.toml"), version: "1.0.0" }] })],
+    ["null msrv", () => ({ packages: [{ ...goodPkg(), rust_version: null }] })],
+  ];
+  for (const [label, make] of badMeta) expectThrow(label, () => validatePackageMetadata(make()));
+  for (const version of ["", "v1.2.3", "1.2", "01.2.3", "1.02.3", "1.2.3-01", "1.2.3-alpha..1",
+    "1.2.3-", "1.2.3+", "1.2.3.4", "1.2.x", " 1.2.3", "1.2.3 "])
+    expectThrow(`invalid version ${JSON.stringify(version)}`,
+      () => validatePackageMetadata({ packages: [{ ...goodPkg(), version }] }));
+  expectThrow("missing version", () => validatePackageMetadata({
+    packages: [{ name: "vaelx-laravel-resilience", manifest_path: resolve("Cargo.toml"), rust_version: "1.100" }],
+  }));
+  expectThrow("non-string version", () => validatePackageMetadata({
+    packages: [{ ...goodPkg(), version: 123 }],
+  }));
+
+  // --- Package metadata: subprocesses via a stub cargo on PATH -------------
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  const metaFile = join(dir, "meta.json");
+  const argsFile = join(dir, "cargo-args");
+  writeFileSync(join(bin, "cargo"),
+    '#!/usr/bin/env bash\nprintf "%s\\n" "$*" > "$FIXTURE_ARGS"\ncat "$FIXTURE_METADATA"\n');
+  chmodSync(join(bin, "cargo"), 0o755);
+  const stubEnv = (extra: Record<string, string> = {}) => ({
+    PATH: `${bin}:${process.env.PATH ?? ""}`,
+    FIXTURE_METADATA: metaFile, FIXTURE_ARGS: argsFile, ...extra,
+  });
+  function stubCheck(label: string, script: string, expected: number, env: Record<string, string>): ReturnType<typeof command> {
+    const result = command(["vjs", script], { ...stubEnv(env), METADATA_PATH: join(dir, "decoy-missing.json") });
+    if (result.code !== expected)
+      throw new Error(`${label}: expected ${expected}, got ${result.code}\n${result.text()}${result.errorText()}`);
+    const args = readFileSync(argsFile, "utf8").trim();
+    if (args !== "metadata --no-deps --format-version 1 --locked")
+      throw new Error(`${label}: production cargo invocation changed: ${args}`);
+    count++;
+    return result;
+  }
+  writeFileSync(metaFile, JSON.stringify(goodMeta()));
+  const msrv = stubCheck("stub msrv exact output (METADATA_PATH ignored)", ".github/scripts/check-msrv.vts", 0, {});
+  if (msrv.text() !== "vaelx-laravel-resilience: rust-version 1.100\nchecked 1 package\n")
+    throw new Error(`msrv output regressed: ${JSON.stringify(msrv.text())}`);
+  count++;
+  for (const [label, mutate] of [
+    ["wrong msrv", (p: any) => { p.rust_version = "1.99"; }],
+    ["wrong name", (p: any) => { p.name = "other"; }],
+    ["wrong path", (p: any) => { p.manifest_path = resolve("elsewhere/Cargo.toml"); }],
+    ["invalid version", (p: any) => { p.version = "v0.0.0-alpha.3"; }],
+  ] as const) {
+    const data: any = goodMeta();
+    mutate(data.packages[0]);
+    writeFileSync(metaFile, JSON.stringify(data));
+    stubCheck(`stub msrv ${label}`, ".github/scripts/check-msrv.vts", 1, {});
+  }
+  writeFileSync(metaFile, JSON.stringify({ packages: [goodPkg(), goodPkg()] }));
+  stubCheck("stub msrv extra package", ".github/scripts/check-msrv.vts", 1, {});
+  // Tag subprocess: exact tag prints only the raw version and appends it.
+  writeFileSync(metaFile, JSON.stringify(goodMeta()));
+  const ghOut = join(dir, "github-output");
+  writeFileSync(ghOut, "prior=1\n");
+  const tagOk = stubCheck("stub exact tag", ".github/scripts/check-release-tag.vts", 0,
+    { TAG: "v0.0.0-alpha.3", GITHUB_OUTPUT: ghOut });
+  if (tagOk.text() !== "0.0.0-alpha.3\n") throw new Error(`tag stdout must be raw version only: ${JSON.stringify(tagOk.text())}`);
+  if (readFileSync(ghOut, "utf8") !== "prior=1\nversion=0.0.0-alpha.3\n")
+    throw new Error("tag script must append version= to GITHUB_OUTPUT");
+  count++;
+  for (const [label, tag] of [
+    ["wrong tag", "vwrong"], ["missing v prefix", "0.0.0-alpha.3"], ["uppercase V", "V0.0.0-alpha.3"],
+    ["missing tag", ""], ["trailing space", "v0.0.0-alpha.3 "],
+  ] as const) {
+    writeFileSync(ghOut, "prior=1\n");
+    stubCheck(`stub tag ${label}`, ".github/scripts/check-release-tag.vts", 1,
+      { TAG: tag, GITHUB_OUTPUT: ghOut });
+    if (readFileSync(ghOut, "utf8") !== "prior=1\n")
+      throw new Error(`tag ${label}: GITHUB_OUTPUT must stay untouched on failure`);
+    count++;
+  }
+  writeFileSync(metaFile, JSON.stringify({ packages: [{ ...goodPkg(), version: "01.2.3" }] }));
+  stubCheck("stub tag invalid metadata version", ".github/scripts/check-release-tag.vts", 1,
+    { TAG: "v01.2.3", GITHUB_OUTPUT: ghOut });
+  // Real cargo, exercised once per entrypoint (no stub on PATH).
+  check("real msrv", ["vjs", ".github/scripts/check-msrv.vts"], 0);
+  const realMeta = command(["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"]);
+  if (!realMeta.success) throw new Error(`real cargo metadata failed: ${realMeta.errorText()}`);
+  const realVersion = validatePackageMetadata(JSON.parse(realMeta.text())).version;
+  count++;
+  const realTag = command(["vjs", ".github/scripts/check-release-tag.vts"], { TAG: `v${realVersion}` });
+  if (realTag.code !== 0 || realTag.text() !== `${realVersion}\n`)
+    throw new Error(`real exact tag failed: ${realTag.code} ${realTag.text()}${realTag.errorText()}`);
+  count++;
+  check("real wrong tag", ["vjs", ".github/scripts/check-release-tag.vts"], 1, { TAG: `v${realVersion}-wrong` });
+  check("real missing tag", ["vjs", ".github/scripts/check-release-tag.vts"], 1, { TAG: "" });
+
+  // --- Sparse-index provenance ---------------------------------------------
+  const index = join(dir, "index");
+  const record = { name: "vaelx-laravel-resilience", vers: "0.0.0-alpha.3", yanked: false, cksum: digestB };
+  const indexEnv = { INDEX_PATH: index, PACKAGE: record.name, VERSION: record.vers,
+    CHECKSUM: record.cksum, INDEX_ALLOW_ABSENT: "", SPARSE_HTTP_STATUS: "200" };
+  for (const [label, content, expected] of [
+    ["matching", JSON.stringify(record), 0],
+    ["missing body", "", 1], ["malformed", "{", 1],
+    ["duplicate", `${JSON.stringify(record)}\n${JSON.stringify(record)}`, 1],
+    ["yanked", JSON.stringify({ ...record, yanked: true }), 1],
+    ["missing yanked", JSON.stringify({ name: record.name, vers: record.vers, cksum: record.cksum }), 1],
+    ["wrong name", JSON.stringify({ ...record, name: "wrong" }), 1],
+    ["wrong version", JSON.stringify({ ...record, vers: "0.2.0" }), 1],
+    ["wrong checksum", JSON.stringify({ ...record, cksum: digestC }), 1],
+    ["malformed version fatal", JSON.stringify({ ...record, vers: "v0.0.0-alpha.3" }), 1],
+    ["trailing newline version fatal", JSON.stringify({ ...record, vers: "0.0.0-alpha.3\n" }), 1],
+  ] as const) {
+    writeFileSync(index, content);
+    check(`sparse ${label}`, ["vjs", ".github/scripts/verify-sparse-index.vts"], expected,
+      label.includes("malformed version") || label.includes("trailing newline version")
+        ? { ...indexEnv, INDEX_ALLOW_ABSENT: "1" } : indexEnv);
+  }
+  writeFileSync(index, JSON.stringify({ ...record, vers: "0.0.0-alpha.3+build.7" }));
+  check("valid build-metadata nonmatch is absent", ["vjs", ".github/scripts/verify-sparse-index.vts"], 3,
+    { ...indexEnv, INDEX_ALLOW_ABSENT: "1" });
+  for (const version of ["01.2.3", "0.0.0-alpha.03"]) {
+    writeFileSync(index, JSON.stringify({ ...record, vers: version }));
+    check(`sparse invalid entry SemVer ${version}`, ["vjs", ".github/scripts/verify-sparse-index.vts"], 1,
+      { ...indexEnv, INDEX_ALLOW_ABSENT: "1" });
+  }
+  writeFileSync(index, JSON.stringify(record));
+  const exactDigest = command(["vjs", ".github/scripts/verify-sparse-index.vts"], indexEnv);
+  if (exactDigest.code !== 0 || exactDigest.text() !== `${record.cksum}\n`)
+    throw new Error("successful sparse verification must print only the exact digest");
+  count++;
+  writeFileSync(index, "");
+  check("explicit 404 absence probe", ["vjs", ".github/scripts/verify-sparse-index.vts"], 3,
+    { ...indexEnv, INDEX_ALLOW_ABSENT: "1", SPARSE_HTTP_STATUS: "404" });
+  check("404 without allow-absent fails", ["vjs", ".github/scripts/verify-sparse-index.vts"], 1,
+    { ...indexEnv, SPARSE_HTTP_STATUS: "404" });
+  check("bad checksum input", ["vjs", ".github/scripts/verify-sparse-index.vts"], 1,
+    { ...indexEnv, CHECKSUM: "BAD" });
+  for (const [label, status, content, expected] of [
+    ["HTTP 200 exact record", "200", JSON.stringify(record), 0],
+    ["HTTP 200 empty is not absent", "200", "", 1],
+    ["HTTP 200 empty object is malformed", "200", "{}", 1],
+    ["HTTP 200 malformed JSON", "200", "{", 1],
+    ["HTTP 200 duplicate", "200", `${JSON.stringify(record)}\n${JSON.stringify(record)}`, 1],
+    ["HTTP 200 yanked", "200", JSON.stringify({ ...record, yanked: true }), 1],
+    ["HTTP 200 wrong digest", "200", JSON.stringify({ ...record, cksum: digestC }), 1],
+    ["HTTP 200 wrong field types", "200", JSON.stringify({ ...record, yanked: "false" }), 1],
+    ["HTTP 200 only other version", "200", JSON.stringify({ ...record, vers: "9.9.9" }), 3],
+    ["HTTP 404 absence", "404", "", 3],
+    ["HTTP 503 is failure", "503", "", 1],
+    ["HTTP 500 is failure", "500", "", 1],
+  ] as const) {
+    writeFileSync(index, content);
+    check(`sparse status ${label}`, ["vjs", ".github/scripts/verify-sparse-index.vts"], expected,
+      { ...indexEnv, SPARSE_HTTP_STATUS: status, INDEX_PATH: index, INDEX_ALLOW_ABSENT: "1" });
+  }
+  writeFileSync(index, `${JSON.stringify(record)}\n${JSON.stringify({ ...record, vers: "not-semver" })}`);
+  check("invalid unrelated record is fatal", ["vjs", ".github/scripts/verify-sparse-index.vts"], 1,
+    { ...indexEnv, INDEX_ALLOW_ABSENT: "1" });
+  // The requested VERSION itself must be strict SemVer: a malformed request
+  // is a failure (1), never a confirmed absence (3), on either status.
+  for (const version of ["v0.0.0-alpha.3", "0.0.0-alpha.03", "0.0", "01.2.3", "1.2.3-", ""]) {
+    writeFileSync(index, JSON.stringify({ ...record, vers: "9.9.9" }));
+    check(`sparse malformed requested VERSION ${JSON.stringify(version)} (200)`,
+      ["vjs", ".github/scripts/verify-sparse-index.vts"], 1,
+      { ...indexEnv, VERSION: version, INDEX_ALLOW_ABSENT: "1" });
+    writeFileSync(index, "");
+    check(`sparse malformed requested VERSION ${JSON.stringify(version)} (404)`,
+      ["vjs", ".github/scripts/verify-sparse-index.vts"], 1,
+      { ...indexEnv, VERSION: version, INDEX_ALLOW_ABSENT: "1", SPARSE_HTTP_STATUS: "404" });
+  }
+
+  // --- Release workflow policy: AST parse of the real file -----------------
+  const releaseText = readFileSync(join(root, ".github/workflows/release.yml"), "utf8");
+  const releaseTree = parseYaml(releaseText);
+  const realErrors = validateReleasePolicy(releaseTree);
+  if (realErrors.length) throw new Error(`release policy failed on the real workflow:\n${realErrors.join("\n")}`);
+  count++;
+  const strictGuardText = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')";
+  const policyFails = (label: string, mutated: string) => {
+    if (mutated === releaseText) throw new Error(`${label}: mutation did not change release.yml`);
+    const errs = validateReleasePolicy(parseYaml(mutated));
+    if (!errs.length) throw new Error(`${label}: policy mutation was not rejected`);
+    count++;
+  };
+  policyFails("guard weakened to tag-only",
+    releaseText.replaceAll(strictGuardText, "startsWith(github.ref, 'refs/tags/v')"));
+  policyFails("guard weakened to push-only",
+    releaseText.replaceAll(strictGuardText, "github.event_name == 'push'"));
+  policyFails("publish needs dropped", releaseText.replace("needs: [check, version]", "needs: [check]"));
+  policyFails("id-token write downgraded", releaseText.replace("id-token: write", "id-token: read"));
+  policyFails("publish cache re-enabled", releaseText.replace('cache: "false"', 'cache: "true"'));
+  policyFails("persist-credentials re-enabled",
+    releaseText.replace("persist-credentials: false", "persist-credentials: true"));
+  policyFails("real publish unlocked", releaseText.replace("cargo publish --locked --no-verify", "cargo publish --no-verify"));
+  policyFails("real publish omits no-verify", releaseText.replace("cargo publish --locked --no-verify", "cargo publish --locked"));
+  policyFails("publish color forced always",
+    releaseText.replace("      CARGO_TERM_COLOR: never\n    steps:", "      CARGO_TERM_COLOR: always\n    steps:"));
+  policyFails("dev ancestry fetch removed",
+    releaseText.replace("git fetch --no-tags origin dev", "true # no fetch"));
+  policyFails("annotated tag type check removed",
+    releaseText.replace("git cat-file -t", "git cat-file -p"));
+  policyFails("annotated tag peeled-commit check weakened",
+    releaseText.replace('"$tagged_commit" != "$GITHUB_SHA"', '"$tagged_commit" = "$GITHUB_SHA"'));
+  policyFails("fetch-depth reduced", releaseText.replace("fetch-depth: 0", "fetch-depth: 1"));
+  policyFails("deny gate removed", releaseText.replace("cargo deny --locked check", "true # deny skipped"));
+  policyFails("audit gate removed", releaseText.replace("run: cargo audit", "run: true # audit skipped"));
+  policyFails("audit deny yanked removed", releaseText.replace("--deny yanked", ""));
+  policyFails("check dry-run turned real",
+    releaseText.replace("cargo publish --dry-run --locked", "cargo publish --locked"));
+  policyFails("version output rewired",
+    releaseText.replace("version: ${{ steps.tag.outputs.version }}", "version: ${{ github.ref_name }}"));
+  policyFails("push tag trigger widened", releaseText.replace('tags: ["v*"]', 'tags: ["*"]'));
+  // A cosmetically different but equivalent guard must still pass.
+  const guardVariant = releaseText.replaceAll(strictGuardText,
+    'github.event_name=="push"  &&  startsWith(github.ref, "refs/tags/v")');
+  if (guardVariant === releaseText) throw new Error("guard variant mutation did not change release.yml");
+  const variantErrors = validateReleasePolicy(parseYaml(guardVariant));
+  if (variantErrors.length) throw new Error(`equivalent guard variant rejected:\n${variantErrors.join("\n")}`);
+  count++;
+  // Pure-AST mutations: grant the check job OIDC, and strip publish needs.
+  const clone = (): any => JSON.parse(JSON.stringify(releaseTree));
+  {
+    const tree = clone();
+    const jobsNode = mapGet(tree, "jobs")!;
+    const checkNode = jobsNode.entries.find((e: any) => e.key === "check")!.value;
+    checkNode.entries.push({ key: "permissions", value: { kind: "map", line: 1, entries: [
+      { key: "id-token", value: { kind: "scalar", value: "write", line: 1, comment: "" }, line: 1 },
+    ] }, line: 1 });
+    if (!validateReleasePolicy(tree).length) throw new Error("AST mutation: check job id-token write not rejected");
+    count++;
+  }
+  {
+    const tree = clone();
+    const jobsNode = mapGet(tree, "jobs")!;
+    const publishNode = jobsNode.entries.find((e: any) => e.key === "publish")!.value;
+    const needsEntry = publishNode.entries.find((e: any) => e.key === "needs");
+    needsEntry.value = { kind: "seq", line: 1, items: [
+      { kind: "scalar", value: "check", line: 1, comment: "" },
+    ] };
+    if (!validateReleasePolicy(tree).length) throw new Error("AST mutation: publish needs [check] not rejected");
+    count++;
+  }
+  {
+    const tree = clone();
+    const jobsNode = mapGet(tree, "jobs")!;
+    const versionNode = jobsNode.entries.find((e: any) => e.key === "version")!.value;
+    const stepsNode = versionNode.entries.find((e: any) => e.key === "steps")!.value;
+    stepsNode.items = stepsNode.items.filter((s: any) =>
+      scalarValue(mapGet(s, "uses")) !== "./.github/actions/setup-rust");
+    if (!validateReleasePolicy(tree).length) throw new Error("AST mutation: version setup-rust removal not rejected");
+    count++;
+  }
+
+  console.log(`release gates: ${count} fixtures passed (single package vaelx-laravel-resilience)`);
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}

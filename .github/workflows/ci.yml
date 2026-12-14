@@ -2,6 +2,11 @@ name: ci
 
 # One crate, one repository. The template is copied to the repository root, so
 # there is no working-directory indirection here.
+#
+# Every Cargo command that resolves dependencies uses --locked, so CI tests
+# the committed Cargo.lock rather than a silently re-resolved graph.
+# `--all-targets` does not run doctests, so doctests are a separate --doc pass.
+# VaelJS is a Linux amd64 binary, so setup-vjs runs only in Linux jobs.
 
 on:
   push:
@@ -23,43 +28,86 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "2"
 
 jobs:
   check:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: ci
 
+      - uses: ./.github/actions/setup-vjs
+        if: matrix.os == 'ubuntu-latest'
+
+      - name: Check action pins, MSRV, and release gates (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          vjs .github/scripts/check-action-pins.vts
+          vjs .github/scripts/check-msrv.vts
+          vjs .github/scripts/test-release-gates.vts
+
       - name: Format
         run: cargo fmt --all -- --check
 
-      - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Clippy (all features)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
-      - name: Test
-        run: cargo test --all-targets --all-features
+      - name: Clippy (no default features, Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
 
-      - name: Documentation
+      - name: Test (default features)
+        run: cargo test --locked --all-targets
+
+      - name: Test (all features)
+        run: cargo test --locked --all-targets --all-features
+
+      - name: Doc tests (default features)
+        run: cargo test --locked --doc
+
+      - name: Documentation (all features)
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --all-features --no-deps
+        run: cargo doc --locked --all-features --no-deps
+
+      - name: Test without default features (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo test --locked --all-targets --no-default-features
+          cargo test --locked --doc --no-default-features
+
+      - name: Doc tests (all features, Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked --doc --all-features
+
+      - name: Documentation (no default features, Linux)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --no-default-features --no-deps
 
   msrv:
     name: msrv
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Installs 1.100.0, the channel in rust-toolchain.toml and the minimum
       # supported version declared in Cargo.toml. Do not float to stable here:
@@ -74,4 +122,6 @@ jobs:
         run: vjs .github/scripts/check-msrv.vts
 
       - name: Test on the minimum supported Rust version
-        run: cargo test --all-targets --all-features
+        run: |
+          cargo test --locked --all-targets --all-features
+          cargo test --locked --doc --all-features

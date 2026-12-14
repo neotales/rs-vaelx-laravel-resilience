@@ -42,6 +42,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -51,7 +53,7 @@ jobs:
         run: cargo install cargo-deny --version 0.20.2 --locked
 
       - name: Check advisories, licences, bans, and sources
-        run: cargo deny check
+        run: cargo deny --locked check
 
   audit:
     name: cargo audit
@@ -59,6 +61,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -74,7 +78,7 @@ jobs:
       # `cargo audit` reads no config file. An advisory ignore lives in
       # deny.toml with its reason and delete condition, and has to be repeated
       # here as `--ignore RUSTSEC-XXXX-YYYY` for a crate that has one. This
-      # template has none, so the command takes no flag. Do not add one to make
-      # a red build green.
+      # crate has none, so no `--ignore` flag is passed. Do not add one to
+      # make a red build green.
       - name: Check the lockfile against the advisory database
-        run: cargo audit
+        run: cargo audit --deny yanked

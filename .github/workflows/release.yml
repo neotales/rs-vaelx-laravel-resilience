@@ -5,13 +5,20 @@ name: release
 #
 # Trusted publishing: the publish job asks crates.io for a short-lived token
 # over OIDC. There is no CARGO_REGISTRY_TOKEN secret in this repository.
-# crates.io cannot bootstrap a crate this way. The first publish of a new crate
-# is manual, through ~/work/rs/publish.sh. See RELEASE.md.
+# crates.io cannot bootstrap a crate this way. The first publish of a new
+# crate is manual, through ~/work/rs/publish.sh. See RELEASE.md.
 #
 # The publish job sets no GitHub environment on purpose. The trusted publisher
 # saved on crates.io for this organisation has an empty environment, and
 # crates.io compares that field with the job's, so an environment on either side
 # alone fails the token exchange.
+#
+# The publish job packages from the clean tag checkout, hashes the archive,
+# and probes the sparse index before any OIDC token is exchanged or any
+# upload is attempted. A version already present with the matching digest is
+# verified and skipped; a mismatched, yanked, malformed or unreachable index
+# record is a failure, never a blind retry. After the single upload attempt,
+# completion is established only by a matching sparse-index record.
 
 on:
   push:
@@ -28,54 +35,137 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "2"
 
 jobs:
   # Runs on both triggers. On workflow_dispatch this job is the whole release:
-  # checks and `cargo publish --dry-run`, never a real publish.
+  # checks and a locked dry run, never a real publish.
   check:
     name: pre-publish checks
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: release
 
+      - uses: ./.github/actions/setup-vjs
+
+      - name: Configure temporary directory
+        run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Check all action pins and release gate fixtures
+        run: |
+          vjs .github/scripts/check-action-pins.vts
+          vjs .github/scripts/test-release-gates.vts
+
+      - name: Check the declared minimum Rust version
+        run: vjs .github/scripts/check-msrv.vts
+
       - name: Format
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: |
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo clippy --locked --all-targets --no-default-features -- -D warnings
 
-      - name: Test
-        run: cargo test --all-targets --all-features
+      - name: Test (default features)
+        run: cargo test --locked --all-targets
+
+      - name: Test (no default features)
+        run: cargo test --locked --no-default-features --all-targets
+
+      - name: Test (all features)
+        run: cargo test --locked --all-targets --all-features
+
+      - name: Doc tests
+        run: |
+          cargo test --locked --doc
+          cargo test --locked --no-default-features --doc
+          cargo test --locked --all-features --doc
+
+      - name: Documentation
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo doc --locked --no-deps
+          cargo doc --locked --no-default-features --no-deps
+          cargo doc --locked --all-features --no-deps
+
+      - name: Install cargo-deny 0.20.2
+        run: cargo install cargo-deny --version 0.20.2 --locked
+
+      - name: Check advisories, licences, bans, and sources
+        run: cargo deny --locked check
+
+      - name: Install cargo-audit 0.22.2
+        run: cargo install cargo-audit --version 0.22.2 --locked
+
+      - name: Check the lockfile against the advisory database
+        run: cargo audit --deny yanked
 
       - name: Package without publishing
-        run: cargo publish --dry-run
+        env:
+          CARGO_TERM_COLOR: never
+        run: cargo publish --dry-run --locked
 
   version:
     name: tag matches the crate version
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: version
 
       - uses: ./.github/actions/setup-vjs
 
+      - name: Configure temporary directory
+        run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Verify the annotated tag points at this commit on the dev lineage
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag_type=$(git cat-file -t "refs/tags/$TAG")
+          if [ "$tag_type" != "tag" ]; then
+            echo "::error::refs/tags/$TAG is a $tag_type, not an annotated tag"
+            exit 1
+          fi
+          tagged_commit=$(git rev-parse "refs/tags/$TAG^{commit}")
+          if [ "$tagged_commit" != "$GITHUB_SHA" ]; then
+            echo "::error::refs/tags/$TAG points at $tagged_commit, not $GITHUB_SHA"
+            exit 1
+          fi
+          git fetch --no-tags origin dev
+          git merge-base --is-ancestor "${GITHUB_SHA}" "origin/dev"
+
       - name: Compare the tag with Cargo.toml
+        id: tag
         env:
           TAG: ${{ github.ref_name }}
         run: vjs .github/scripts/check-release-tag.vts
 
   publish:
     name: publish to crates.io
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [check, version]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     # No GitHub environment, deliberately. The trusted publisher stored on
     # crates.io for this organisation has an empty environment, and crates.io
     # compares that field with the job's. Setting `environment: release` here
@@ -85,23 +175,162 @@ jobs:
     permissions:
       id-token: write
       contents: read
+    env:
+      CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
+      # No cache restore or save in this job: it holds the OIDC permission,
+      # and a restored build cache must never feed the publish build.
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: release-publish
+          cache: "false"
+
+      - uses: ./.github/actions/setup-vjs
+
+      # Package the clean tag archive and probe the sparse index before any
+      # token is minted. The verifier exits 0 for an exact matching record,
+      # 3 for a confirmed absence, and 1 for any other outcome. Only a
+      # confirmed absence leads to the auth and publish steps below.
+      - name: Package and probe the sparse index before auth
+        id: package
+        env:
+          TMPDIR: ${{ runner.temp }}
+          PACKAGE: vaelx-laravel-resilience
+          PACKAGE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          index_path="$scratch/index"
+          CARGO_TERM_COLOR=never cargo package --locked --no-verify
+          digest=$(sha256sum "target/package/$PACKAGE-$PACKAGE_VERSION.crate" | cut -d ' ' -f 1)
+          fetch_status=0
+          code=$(curl --proto '=https' --tlsv1.2 -sS --connect-timeout 15 --max-time 60 -o "$index_path" -w '%{http_code}' "https://index.crates.io/va/el/$PACKAGE") || fetch_status=$?
+          if [ "$fetch_status" -ne 0 ]; then
+            echo "::error::sparse-index fetch failed for $PACKAGE"
+            exit 1
+          fi
+          case "$code" in
+            200|404) ;;
+            *) echo "::error::sparse-index transport failed (HTTP $code)"; exit 1 ;;
+          esac
+          result=0
+          INDEX_PATH="$index_path" PACKAGE="$PACKAGE" VERSION="$PACKAGE_VERSION" \
+            SPARSE_HTTP_STATUS="$code" CHECKSUM="$digest" INDEX_ALLOW_ABSENT=1 \
+            vjs .github/scripts/verify-sparse-index.vts || result=$?
+          case "$result" in
+            0) index_present=true ;;
+            3) index_present=false ;;
+            *) echo "::error::sparse-index provenance check failed for $PACKAGE $PACKAGE_VERSION"; exit 1 ;;
+          esac
+          {
+            echo "PACKAGE=$PACKAGE"
+            echo "PACKAGE_VERSION=$PACKAGE_VERSION"
+            echo "PACKAGE_DIGEST=$digest"
+            echo "INDEX_PATH=$index_path"
+            echo "INDEX_PRESENT=$index_present"
+          } >> "$GITHUB_ENV"
+          {
+            echo "package=$PACKAGE"
+            echo "version=$PACKAGE_VERSION"
+            echo "digest=$digest"
+            echo "index_path=$index_path"
+            echo "index_present=$index_present"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$index_present" = "true" ]; then
+            line="status=VERIFIED package=$PACKAGE version=$PACKAGE_VERSION commit=$GITHUB_SHA sha256=$digest"
+            printf '%s\n' "$line"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
 
       # Fails when the crate does not exist on crates.io yet, or when the
       # trusted publisher does not match this repository, this workflow file and
       # an empty environment. That is the intended failure: there is nothing to
       # fall back to, and no token to widen. See RELEASE.md for the first
-      # publish.
+      # publish. Skipped entirely when the version is already verified present.
       - name: Exchange the OIDC token for a crates.io token
+        if: steps.package.outputs.index_present != 'true'
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        env:
+          TMPDIR: ${{ runner.temp }}
 
-      - name: Publish
+      # Publish exactly once. If the upload fails or its response is lost,
+      # completion is established only by polling the sparse index for the
+      # matching digest; the upload is never blindly replayed.
+      - name: Publish once and verify against the sparse index
+        if: steps.package.outputs.index_present != 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish
+          TMPDIR: ${{ runner.temp }}
+          PACKAGE: ${{ steps.package.outputs.package }}
+          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+          PACKAGE_DIGEST: ${{ steps.package.outputs.digest }}
+          INDEX_PATH: ${{ steps.package.outputs.index_path }}
+        run: |
+          set -euo pipefail
+
+          summary() {
+            printf '%s\n' "$1"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          }
+          cleanup() {
+            local status=$?
+            if [ "$status" -ne 0 ]; then
+              summary "status=FAILED package=$PACKAGE version=$PACKAGE_VERSION commit=$GITHUB_SHA sha256=$PACKAGE_DIGEST"
+            fi
+          }
+          trap cleanup EXIT
+
+          verify_index() {
+            local code result
+            code=$(curl --proto '=https' --tlsv1.2 -sS --connect-timeout 15 --max-time 60 -o "$INDEX_PATH" -w '%{http_code}' "https://index.crates.io/va/el/$PACKAGE") || return 1
+            case "$code" in
+              200) ;;
+              404) : > "$INDEX_PATH" ;;
+              *) echo "::error::sparse-index transport failed (HTTP $code)"; return 1 ;;
+            esac
+            result=0
+            INDEX_PATH="$INDEX_PATH" PACKAGE="$PACKAGE" VERSION="$PACKAGE_VERSION" \
+              SPARSE_HTTP_STATUS="$code" CHECKSUM="$PACKAGE_DIGEST" INDEX_ALLOW_ABSENT=1 \
+              vjs .github/scripts/verify-sparse-index.vts || result=$?
+            return "$result"
+          }
+
+          await_index() {
+            local probe result
+            for probe in $(seq 1 20); do
+              result=0
+              verify_index || result=$?
+              case "$result" in
+                0) return 0 ;;
+                3) sleep 20 ;;
+                *) return 1 ;;
+              esac
+            done
+            echo "::error::sparse-index propagation timed out for $PACKAGE $PACKAGE_VERSION"
+            return 1
+          }
+
+          set +e
+          output=$(CARGO_TERM_COLOR=never cargo publish --locked --no-verify 2>&1)
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          if [ "$status" -eq 0 ]; then
+            await_index
+            summary "status=VERIFIED package=$PACKAGE version=$PACKAGE_VERSION commit=$GITHUB_SHA sha256=$PACKAGE_DIGEST"
+            exit 0
+          fi
+          # An upload can succeed even when its response is lost. Do not
+          # replay it: only registry identity establishes completion, and
+          # confirmed absence after bounded polling is a failure.
+          echo "::error::cargo publish failed (exit $status); verifying the registry instead of retrying the upload"
+          await_index
+          summary "status=VERIFIED package=$PACKAGE version=$PACKAGE_VERSION commit=$GITHUB_SHA sha256=$PACKAGE_DIGEST"

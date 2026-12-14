@@ -1,0 +1,246 @@
+// A deliberately restricted YAML 1.2 parser. Unsupported syntax is an error,
+// never an excuse to ignore part of a document.
+export type Node = { kind: "scalar"; value: string; line: number; comment: string } |
+  { kind: "map"; entries: { key: string; value: Node; line: number }[]; line: number } |
+  { kind: "seq"; items: Node[]; line: number };
+
+/** Return the value node for `key` in a mapping node, or undefined. */
+export function mapGet(node: Node | undefined, key: string): Node | undefined {
+  return node?.kind === "map" ? node.entries.find(entry => entry.key === key)?.value : undefined;
+}
+
+/** Return the text of a scalar node, or undefined for any other node kind. */
+export function scalarValue(node: Node | undefined): string | undefined {
+  return node?.kind === "scalar" ? node.value : undefined;
+}
+
+/** Return the sequence items of a sequence node, or an empty array. */
+export function seqItems(node: Node | undefined): Node[] {
+  return node?.kind === "seq" ? node.items : [];
+}
+
+type Line = { indent: number; text: string; line: number; comment: string };
+
+function parts(text: string): [string, string] {
+  let quote = "";
+  let expression = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (!quote && text.slice(i, i + 3) === "${{") { expression = true; i += 2; continue; }
+    if (expression && text.slice(i, i + 2) === "}}") { expression = false; i++; continue; }
+    if (expression) continue;
+    if (quote === '"' && c === "\\") { i++; continue; }
+    if (quote && c === quote) {
+      if (quote === "'" && text[i + 1] === "'") { i++; continue; }
+      quote = "";
+    } else if (!quote && (c === "'" || c === '"') &&
+      (i === 0 || /[\s[:,]/.test(text[i - 1]!))) quote = c;
+    else if (!quote && c === "#" && (i === 0 || /\s/.test(text[i - 1]!)))
+      return [text.slice(0, i).trimEnd(), text.slice(i + 1).trim()];
+  }
+  if (quote || expression) throw new Error("unterminated quote or expression");
+  return [text.trimEnd(), ""];
+}
+
+function scalar(text: string, line: number, comment = ""): Node {
+  if (!text) return { kind: "scalar", value: "", line, comment };
+  let value = text;
+  if (text[0] === '"') {
+    try { value = JSON.parse(text); } catch { throw new Error(`line ${line}: invalid double-quoted scalar`); }
+    if (typeof value !== "string") throw new Error(`line ${line}: invalid scalar`);
+  } else if (text[0] === "'") {
+    if (!/^'(?:[^']|'')*'$/.test(text)) throw new Error(`line ${line}: invalid single-quoted scalar`);
+    value = text.slice(1, -1).replace(/''/g, "'");
+  } else {
+    const masked = text.replace(/\$\{\{.*?\}\}/g, "EXPR");
+    if (/^[!&*%@`|>{}\[\],]|^(?:---|\.\.\.)(?:\s|$)|^\?(?:\s|$)|^-(?:\s|$)|:\s|(?:^|\s)(?:&(?!&)|\*)(?:\S|$)|[{}\[\]]/.test(masked))
+      throw new Error(`line ${line}: unsupported plain scalar`);
+  }
+  return { kind: "scalar", value, line, comment };
+}
+
+function colon(text: string): number {
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (quote === '"' && c === "\\") { i++; continue; }
+    if (quote && c === quote) {
+      if (quote === "'" && text[i + 1] === "'") { i++; continue; }
+      quote = "";
+    } else if (!quote && (c === "'" || c === '"') && i === 0) quote = c;
+    else if (!quote && c === ":" && (i + 1 === text.length || /\s/.test(text[i + 1]!))) return i;
+  }
+  return -1;
+}
+
+/** Split flow-collection text on commas outside quotes, expressions and nesting. */
+function splitFlow(inner: string, line: number): string[] {
+  const parts: string[] = [];
+  let start = 0, quote = "", expression = false, depth = 0;
+  for (let i = 0; i <= inner.length; i++) {
+    const c = inner[i];
+    if (!quote && !expression && inner.slice(i, i + 3) === "${{") { expression = true; i += 2; continue; }
+    if (expression) {
+      if (inner.slice(i, i + 2) === "}}") { expression = false; i++; }
+      continue;
+    }
+    if (i === inner.length) break;
+    if (quote === '"' && c === "\\") { i++; continue; }
+    if (quote && c === quote) {
+      if (quote === "'" && inner[i + 1] === "'") { i++; continue; }
+      quote = ""; continue;
+    }
+    if (!quote && (c === "'" || c === '"')) { quote = c; continue; }
+    if (!quote && (c === "[" || c === "{")) depth++;
+    else if (!quote && (c === "]" || c === "}")) {
+      depth--;
+      if (depth < 0) throw new Error(`line ${line}: unbalanced flow collection`);
+    } else if (!quote && depth === 0 && c === ",") {
+      parts.push(inner.slice(start, i)); start = i + 1;
+    }
+  }
+  if (quote || expression || depth !== 0) throw new Error(`line ${line}: unbalanced flow collection`);
+  parts.push(inner.slice(start));
+  return parts;
+}
+
+/** Index of the top-level `:` separating a flow-mapping key, or -1. */
+function flowColon(text: string): number {
+  let quote = "", expression = false, depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (!quote && !expression && text.slice(i, i + 3) === "${{") { expression = true; i += 2; continue; }
+    if (expression) {
+      if (text.slice(i, i + 2) === "}}") { expression = false; i++; }
+      continue;
+    }
+    if (quote === '"' && c === "\\") { i++; continue; }
+    if (quote && c === quote) {
+      if (quote === "'" && text[i + 1] === "'") { i++; continue; }
+      quote = ""; continue;
+    }
+    if (!quote && (c === "'" || c === '"')) { quote = c; continue; }
+    if (!quote && (c === "[" || c === "{")) depth++;
+    else if (!quote && (c === "]" || c === "}")) depth--;
+    else if (!quote && depth === 0 && c === ":") return i;
+  }
+  return -1;
+}
+
+/** Parse one flow value: a flow mapping, flow sequence, or scalar. */
+function flowValue(text: string, line: number): Node {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{")) {
+    if (!trimmed.endsWith("}")) throw new Error(`line ${line}: invalid flow mapping`);
+    const inner = trimmed.slice(1, -1);
+    const entries: { key: string; value: Node; line: number }[] = [];
+    const keys = new Set<string>();
+    if (inner.trim()) {
+      for (const part of splitFlow(inner, line)) {
+        const split = flowColon(part);
+        if (split < 0) throw new Error(`line ${line}: invalid flow mapping entry`);
+        const k = scalar(part.slice(0, split).trim(), line);
+        if (k.kind !== "scalar" || !k.value || k.value === "<<" || keys.has(k.value))
+          throw new Error(`line ${line}: invalid or duplicate flow mapping key`);
+        keys.add(k.value);
+        const rawValue = part.slice(split + 1).trim();
+        entries.push({ key: k.value, value: rawValue ? flowValue(rawValue, line) : scalar("", line), line });
+      }
+    }
+    return { kind: "map", entries, line };
+  }
+  if (trimmed.startsWith("[")) {
+    if (!trimmed.endsWith("]")) throw new Error(`line ${line}: invalid flow sequence`);
+    const inner = trimmed.slice(1, -1);
+    if (!inner.trim()) return { kind: "seq", items: [], line };
+    const items: Node[] = [];
+    for (const part of splitFlow(inner, line)) {
+      const item = part.trim();
+      if (!item) throw new Error(`line ${line}: empty flow item`);
+      items.push(flowValue(item, line));
+    }
+    return { kind: "seq", items, line };
+  }
+  return scalar(trimmed, line);
+}
+
+export function parseYaml(source: string): Node {
+  const raw = source.replace(/\r\n?/g, "\n").split("\n");
+  const lines: Line[] = [];
+  let blockIndent: number | null = null;
+  let contentIndent: number | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const line = raw[i]!;
+    const indent = /^ */.exec(line)![0].length;
+    if (blockIndent !== null && !line.trim()) continue;
+    if (blockIndent !== null && indent > blockIndent) {
+      if (contentIndent === null) contentIndent = indent;
+      else if (indent < contentIndent) throw new Error(`line ${i + 1}: invalid block scalar indentation`);
+      continue;
+    }
+    if (/^ *\t/.test(line)) throw new Error(`line ${i + 1}: tab indentation`);
+    blockIndent = null;
+    contentIndent = null;
+    const [text, comment] = parts(line.slice(indent));
+    if (text) {
+      lines.push({ indent, text, line: i + 1, comment });
+      if (/(?:^|:\s+|-\s+)[|>][-+]?$/.test(text))
+        blockIndent = indent + (/^-( +)/.exec(text)?.[0].length ?? 0);
+    }
+  }
+  let pos = 0;
+  function value(text: string, line: Line, parentIndent: number): Node {
+    if (!text) {
+      if (pos < lines.length && lines[pos]!.indent > parentIndent) return block(lines[pos]!.indent);
+      return scalar("", line.line, line.comment);
+    }
+    if (/^[|>][-+]?$/.test(text)) {
+      // Block bodies are opaque YAML scalars but retain text for expression checks.
+      const start = line.line;
+      const endLine = pos < lines.length ? lines[pos]!.line - 1 : raw.length;
+      const body = raw.slice(start, endLine).join("\n");
+      return { kind: "scalar", value: body, line: line.line, comment: line.comment };
+    }
+    if (text.startsWith("[") || text.startsWith("{")) return flowValue(text, line.line);
+    return scalar(text, line.line, line.comment);
+  }
+  function map(indent: number, first?: Line): Node {
+    const entries: { key: string; value: Node; line: number }[] = [];
+    const keys = new Set<string>();
+    const firstLine = first?.line ?? lines[pos]!.line;
+    let current = first;
+    while (current || (pos < lines.length && lines[pos]!.indent === indent && !/^-(?:\s|$)/.test(lines[pos]!.text))) {
+      const line = current ?? lines[pos++]!;
+      current = undefined;
+      const split = colon(line.text);
+      if (split < 0) throw new Error(`line ${line.line}: expected mapping`);
+      const k = scalar(line.text.slice(0, split).trim(), line.line);
+      if (k.kind !== "scalar" || !k.value || k.value === "<<" || keys.has(k.value))
+        throw new Error(`line ${line.line}: invalid or duplicate key`);
+      keys.add(k.value);
+      entries.push({ key: k.value, value: value(line.text.slice(split + 1).trim(), line, indent), line: line.line });
+    }
+    return { kind: "map", entries, line: firstLine };
+  }
+  function block(indent: number): Node {
+    const first = lines[pos]!;
+    if (!/^-(?:\s|$)/.test(first.text)) return map(indent);
+    const items: Node[] = [];
+    while (pos < lines.length && lines[pos]!.indent === indent && /^-(?:\s|$)/.test(lines[pos]!.text)) {
+      const line = lines[pos++]!;
+      const match = /^-( +|$)/.exec(line.text)!;
+      const rest = line.text.slice(match[0].length);
+      if (rest.startsWith("{") || rest.startsWith("[")) {
+        items.push(value(rest, line, indent));
+      } else if (colon(rest) >= 0) {
+        const childIndent = indent + match[0].length;
+        items.push(map(childIndent, { ...line, indent: childIndent, text: rest }));
+      } else items.push(value(rest, line, indent));
+    }
+    return { kind: "seq", items, line: first.line };
+  }
+  if (!lines.length || lines[0]!.indent !== 0) throw new Error("empty or indented document");
+  const result = block(0);
+  if (pos !== lines.length) throw new Error(`line ${lines[pos]!.line}: malformed indentation or multiple documents`);
+  return result;
+}

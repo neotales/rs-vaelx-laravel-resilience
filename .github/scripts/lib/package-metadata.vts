@@ -1,0 +1,36 @@
+// Cargo is the TOML parser; fixture validation never overrides production input.
+import { resolve } from "node:path";
+import { execSync } from "vael:exec";
+
+interface PackageMetadata {
+  name: string;
+  manifest_path: string;
+  version: string;
+  rust_version: string;
+}
+
+export function packageMetadata(): PackageMetadata {
+  const result = execSync(
+    ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
+    { stdout: "piped", stderr: "piped" },
+  );
+  if (!result.success) throw new Error("locked cargo metadata failed");
+  return validatePackageMetadata(JSON.parse(result.text()));
+}
+
+export function validatePackageMetadata(data: unknown): PackageMetadata {
+  if (!data || typeof data !== "object" || !("packages" in data) ||
+      !Array.isArray(data.packages) || data.packages.length !== 1)
+    throw new Error("cargo metadata must contain exactly one package");
+  const pkg = data.packages[0];
+  if (!pkg || pkg.name !== "vaelx-laravel-resilience")
+    throw new Error("expected package vaelx-laravel-resilience");
+  if (pkg.manifest_path !== resolve("Cargo.toml"))
+    throw new Error("expected the root Cargo.toml manifest path");
+  const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+  if (typeof pkg.version !== "string" || semver.exec(pkg.version)?.[0] !== pkg.version)
+    throw new Error("expected a strict SemVer 2.0.0 package version");
+  if (pkg.rust_version !== "1.100")
+    throw new Error('expected rust-version = "1.100"');
+  return pkg as PackageMetadata;
+}

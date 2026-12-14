@@ -12,14 +12,16 @@ on:
     branches:
       - "**"
     paths:
-      - ".github/workflows/**"
-      - ".github/actions/**"
-      - ".github/scripts/**"
+      - ".github/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
   pull_request:
     paths:
-      - ".github/workflows/**"
-      - ".github/actions/**"
-      - ".github/scripts/**"
+      - ".github/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
   workflow_dispatch:
 
 permissions:
@@ -29,11 +31,26 @@ jobs:
   pins:
     name: uses pins are commit SHAs
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The gate fixtures invoke `cargo metadata --locked` against this
+      # manifest, so they need the pinned toolchain, not whatever the
+      # runner image happens to ship.
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: action-pins
 
       - uses: ./.github/actions/setup-vjs
 
       - name: Check every uses pin
+        shell: bash
         run: vjs .github/scripts/check-action-pins.vts
+
+      - name: Test release gates offline
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: vjs .github/scripts/test-release-gates.vts

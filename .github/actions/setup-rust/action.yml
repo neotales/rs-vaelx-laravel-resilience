@@ -8,7 +8,11 @@ inputs:
     default: "."
   cache-key:
     description: Cache key for this pipeline. One group's build must not fill another's cache.
-    required: true
+    required: false
+  cache:
+    description: Restore and save the pipeline cache.
+    required: false
+    default: "true"
 
 runs:
   using: composite
@@ -35,7 +39,15 @@ runs:
           exit 1
         fi
 
+    - name: Require a key when caching
+      if: inputs.cache == 'true'
+      shell: bash
+      env:
+        CACHE_KEY: ${{ inputs.cache-key }}
+      run: test -n "$CACHE_KEY"
+
     - name: Cache this pipeline's build
+      if: inputs.cache == 'true'
       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       with:
         workspaces: ${{ inputs.root }} -> target
