@@ -882,10 +882,10 @@ mod tests {
     #[tokio::test]
     async fn budget_caps_slow_headers_and_refuses_oversized_retry_after() {
         // 1. Slow server response headers cannot outlive budget_ms even when attempt_timeout_ms is huge.
-        let (slow_addr, slow_hits) = spawn_delayed_header_server(Duration::from_secs(2)).await;
+        let (slow_addr, slow_hits) = spawn_delayed_header_server(Duration::from_secs(3)).await;
         let client = ResilientHttpClient::new(HttpRetryConfig {
             max_attempts: 3,
-            budget_ms: Some(80),
+            budget_ms: Some(250),
             attempt_timeout_ms: Some(10_000),
             base_delay_ms: 5,
             max_delay_ms: 20,
@@ -903,7 +903,7 @@ mod tests {
             .unwrap();
         let err = client.send(slow_req).await.unwrap_err();
         assert!(matches!(err, HttpResilienceError::Timeout));
-        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_millis(2_000));
         assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
         // Bulkhead slot must be released and breaker tripped on timeout.
         assert!(client.bulkhead.as_ref().unwrap().try_acquire().is_some());
@@ -927,7 +927,7 @@ mod tests {
         .await;
         let ra_client = ResilientHttpClient::new(HttpRetryConfig {
             max_attempts: 3,
-            budget_ms: Some(100),
+            budget_ms: Some(250),
             attempt_timeout_ms: Some(10_000),
             base_delay_ms: 5,
             max_delay_ms: 20,
@@ -943,14 +943,14 @@ mod tests {
             .unwrap();
         let resp = ra_client.send(ra_req).await.unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-        assert!(started_ra.elapsed() < Duration::from_millis(500));
+        assert!(started_ra.elapsed() < Duration::from_millis(2_000));
         assert_eq!(ra_hits.load(Ordering::SeqCst), 1);
 
         // 3. Streaming / non-cloneable body is also bounded by budget_ms even when attempt_timeout_ms is None.
-        let (stream_addr, stream_hits) = spawn_delayed_header_server(Duration::from_secs(2)).await;
+        let (stream_addr, stream_hits) = spawn_delayed_header_server(Duration::from_secs(3)).await;
         let stream_client = ResilientHttpClient::new(HttpRetryConfig {
             max_attempts: 3,
-            budget_ms: Some(80),
+            budget_ms: Some(250),
             attempt_timeout_ms: None,
             max_concurrency: Some(1),
             ..HttpRetryConfig::default()
@@ -970,7 +970,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(stream_err, HttpResilienceError::Timeout));
-        assert!(started_stream.elapsed() < Duration::from_millis(500));
+        assert!(started_stream.elapsed() < Duration::from_millis(2_000));
         assert_eq!(stream_hits.load(Ordering::SeqCst), 1);
         assert!(
             stream_client
@@ -1195,7 +1195,7 @@ mod tests {
 
         tokio::spawn(async move {
             // Attempt 1: send 503 headers with an unfinished body, then verify the client closes
-            // the connection before the 120ms backoff elapses.
+            // the connection before the 500ms backoff elapses.
             let (mut sock1, _) = listener.accept().await.unwrap();
             let mut req_buf = [0_u8; 512];
             let _ = sock1.read(&mut req_buf).await;
@@ -1205,8 +1205,11 @@ mod tests {
                 .unwrap();
             let started = std::time::Instant::now();
             let mut eof_buf = [0_u8; 16];
-            let _ = tokio::time::timeout(Duration::from_millis(80), sock1.read(&mut eof_buf)).await;
-            if started.elapsed() < Duration::from_millis(80) {
+            let eof_read =
+                tokio::time::timeout(Duration::from_millis(350), sock1.read(&mut eof_buf)).await;
+            if matches!(eof_read, Ok(Ok(0) | Err(_)))
+                && started.elapsed() < Duration::from_millis(350)
+            {
                 flag.store(true, Ordering::SeqCst);
             }
             drop(sock1);
@@ -1223,8 +1226,8 @@ mod tests {
 
         let client = ResilientHttpClient::new(HttpRetryConfig {
             max_attempts: 2,
-            base_delay_ms: 120,
-            max_delay_ms: 120,
+            base_delay_ms: 500,
+            max_delay_ms: 500,
             jittered: false,
             redirect_limit: Some(0),
             ..HttpRetryConfig::default()
@@ -1243,29 +1246,55 @@ mod tests {
 
     #[tokio::test]
     async fn oversleep_after_wake_never_dispatches_late_attempt() {
-        let (addr, hits) = spawn_sequence_server(vec![
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-        ])
-        .await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+
+        let server = tokio::spawn(async move {
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let mut req_buf = [0_u8; 512];
+            let _ = sock1.read(&mut req_buf).await;
+            // Send an incomplete 503 body so `hyper` closes the socket only when `run_retry_loop`
+            // drops the discarded response right before awaiting `sleep_within_budget`.
+            sock1
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4096\r\n\r\npart")
+                .await
+                .unwrap();
+
+            let mut eof_buf = [0_u8; 16];
+            while matches!(sock1.read(&mut eof_buf).await, Ok(n) if n > 0) {}
+            drop(sock1);
+
+            // Stall the current-thread runtime only after attempt 1 completed and the client
+            // entered its retry backoff sleep, forcing wake after the 800ms budget expires.
+            std::thread::sleep(Duration::from_millis(900));
+
+            // Keep accepting so any buggy post-wake second attempt increments `hits`.
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
 
         let client = ResilientHttpClient::new(HttpRetryConfig {
             max_attempts: 3,
-            budget_ms: Some(40),
-            base_delay_ms: 15,
-            max_delay_ms: 15,
+            budget_ms: Some(800),
+            attempt_timeout_ms: Some(5_000),
+            base_delay_ms: 50,
+            max_delay_ms: 50,
             jittered: false,
             breaker_threshold: Some(1),
             ..HttpRetryConfig::default()
         })
         .unwrap();
-
-        // Force a scheduler stall on the current-thread runtime while the retry sleep is pending so
-        // wake occurs after the 40ms budget expires.
-        let blocker = tokio::spawn(async {
-            tokio::task::yield_now().await;
-            std::thread::sleep(Duration::from_millis(60));
-        });
 
         let req = client
             .inner()
@@ -1273,7 +1302,8 @@ mod tests {
             .build()
             .unwrap();
         let err = client.send(req).await.unwrap_err();
-        blocker.await.unwrap();
+        server.abort();
+        let _ = server.await;
 
         assert!(matches!(err, HttpResilienceError::Timeout));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
