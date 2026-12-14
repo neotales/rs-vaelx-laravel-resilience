@@ -172,6 +172,10 @@ impl fmt::Debug for RetryBackoffMiddleware {
 
 impl RetryBackoffMiddleware {
     /// Creates retry middleware capping execution at `max_attempts` (minimum `1`).
+    ///
+    /// If `delay` configures `max < base`, `base` is clamped to `max` in
+    /// [`Self::delay_for_attempt`]; use [`Self::try_new`] for strict [`RetryPolicyError`]
+    /// validation.
     #[must_use]
     pub fn new(max_attempts: u32, delay: Delay) -> Self {
         Self {

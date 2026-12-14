@@ -549,6 +549,11 @@ async fn schedule_call_resilient_retries_transient_failures_to_success() {
 
 #[tokio::test]
 async fn service_provider_and_laravel_reqwest_types_are_interchangeable() {
+    // Ensure a standalone ResilientHttpClient installs the ring crypto provider cleanly before a
+    // caller constructs a raw laravel::http::client::reqwest::Client.
+    let _standalone = ResilientHttpClient::new(HttpRetryConfig::default())
+        .expect("standalone ResilientHttpClient installs crypto provider");
+
     let custom_reqwest: laravel::http::client::reqwest::Client =
         laravel::http::client::reqwest::Client::builder()
             .redirect(laravel::http::client::reqwest::redirect::Policy::none())
@@ -577,4 +582,25 @@ async fn service_provider_and_laravel_reqwest_types_are_interchangeable() {
         .build()
         .expect("interchangeable reqwest Request");
     assert_eq!(built_req.method(), laravel::http::Method::GET);
+
+    // Also verify `with_client_builder` through `ResilienceServiceProvider`.
+    let builder_app = Application::configure()
+        .with_env("APP_KEY", test_app_key())
+        .with_providers(|providers| {
+            providers.add(
+                ResilienceServiceProvider::new(HttpRetryConfig {
+                    redirect_limit: Some(0),
+                    ..HttpRetryConfig::default()
+                })
+                .with_client_builder(|b| b.user_agent("vaelx-test/0.1")),
+            );
+        })
+        .create();
+    let builder_resolved = builder_app.resolve::<ResilientHttpClient>().await;
+    let built_req2: laravel::http::client::reqwest::Request = builder_resolved
+        .inner()
+        .get("http://127.0.0.1:9/health")
+        .build()
+        .expect("with_client_builder reqwest Request");
+    assert_eq!(built_req2.method(), laravel::http::Method::GET);
 }

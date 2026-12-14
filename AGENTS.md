@@ -13,7 +13,7 @@ vjs .github/scripts/check-action-pins.vts
 vjs .github/scripts/test-release-gates.vts
 vjs .github/scripts/check-msrv.vts
 # Set TAG to v plus the candidate's actual version:
-TAG=v0.0.0-alpha.2 vjs .github/scripts/check-release-tag.vts
+TAG=v0.1.0 vjs .github/scripts/check-release-tag.vts
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo clippy --locked --all-targets --no-default-features -- -D warnings

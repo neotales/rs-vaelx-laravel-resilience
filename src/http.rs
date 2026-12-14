@@ -140,7 +140,6 @@ impl HttpRetryConfig {
 }
 
 /// Errors returned by [`ResilientHttpClient`].
-#[derive(Debug)]
 pub enum HttpResilienceError {
     /// Retry policy configuration was invalid (`max_attempts == 0` or `max < base`).
     InvalidRetryPolicy(RetryPolicyError),
@@ -157,6 +156,31 @@ pub enum HttpResilienceError {
     Transport(reqwest::Error),
 }
 
+impl fmt::Debug for HttpResilienceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRetryPolicy(err) => {
+                f.debug_tuple("InvalidRetryPolicy").field(err).finish()
+            }
+            Self::InvalidPolicy(err) => f.debug_tuple("InvalidPolicy").field(err).finish(),
+            Self::BreakerOpen => f.write_str("BreakerOpen"),
+            Self::BulkheadFull => f.write_str("BulkheadFull"),
+            Self::Timeout => f.write_str("Timeout"),
+            // Format scrubbed Display and predicate flags rather than delegating to reqwest::Error's
+            // Debug, which can print nested source URLs (such as https_only redirect rejections).
+            Self::Transport(err) => f
+                .debug_struct("Transport")
+                .field("message", &err.to_string())
+                .field("is_builder", &err.is_builder())
+                .field("is_redirect", &err.is_redirect())
+                .field("is_timeout", &err.is_timeout())
+                .field("is_connect", &err.is_connect())
+                .field("status", &err.status())
+                .finish(),
+        }
+    }
+}
+
 impl fmt::Display for HttpResilienceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -170,7 +194,16 @@ impl fmt::Display for HttpResilienceError {
     }
 }
 
-impl std::error::Error for HttpResilienceError {}
+impl std::error::Error for HttpResilienceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidRetryPolicy(err) => Some(err),
+            Self::InvalidPolicy(err) => Some(err),
+            Self::Transport(err) => Some(err),
+            Self::BreakerOpen | Self::BulkheadFull | Self::Timeout => None,
+        }
+    }
+}
 
 impl From<RetryPolicyError> for HttpResilienceError {
     fn from(value: RetryPolicyError) -> Self {
@@ -591,6 +624,12 @@ impl ResilienceServiceProvider {
     }
 
     /// Configures the provider to wrap a caller-supplied [`reqwest::Client`].
+    ///
+    /// Note that `http_config.redirect_limit` is ignored for prebuilt clients (the supplied client
+    /// keeps its own redirect, retry, and TLS settings). If you construct `client` before
+    /// `Application::configure()` runs, install a `rustls::crypto::CryptoProvider` first (or use
+    /// [`Self::with_client_builder`], which installs the `ring` provider inside the singleton
+    /// factory).
     #[must_use]
     pub fn with_client(mut self, client: reqwest::Client) -> Self {
         self.client = ProviderClient::Custom(client);
@@ -933,6 +972,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_builder_and_redirect_errors_strip_secrets_and_do_not_trip_breaker() {
+        ensure_rustls_provider();
         let (ok_addr, ok_hits) = spawn_sequence_server(vec![
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
         ])
@@ -1028,6 +1068,35 @@ mod tests {
         let resp = client.send(ok_req).await.unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert_eq!(ok_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn https_only_error_preserves_source_without_leaking_url_or_tripping_breaker() {
+        ensure_rustls_provider();
+        let https_only_client = ResilientHttpClient::with_builder(
+            HttpRetryConfig {
+                max_attempts: 1,
+                breaker_threshold: Some(1),
+                ..HttpRetryConfig::default()
+            },
+            |b| b.https_only(true),
+        )
+        .unwrap();
+        let https_req = reqwest::Request::new(
+            reqwest::Method::GET,
+            reqwest::Url::parse("http://user:nested-pass@127.0.0.1/cb?secret=nested-query")
+                .unwrap(),
+        );
+        let https_err = https_only_client.send(https_req).await.unwrap_err();
+        assert!(std::error::Error::source(&https_err).is_some());
+        assert!(!format!("{https_err}").contains("nested-pass"));
+        assert!(!format!("{https_err}").contains("nested-query"));
+        assert!(!format!("{https_err:?}").contains("nested-pass"));
+        assert!(!format!("{https_err:?}").contains("nested-query"));
+        assert_eq!(
+            https_only_client.breaker.as_ref().unwrap().state(),
+            neotales_resilience::BreakerState::Closed
+        );
     }
 
     #[tokio::test]

@@ -174,6 +174,9 @@ enum ThrottleKey {
 }
 
 /// Laravel HTTP middleware enforcing [`neotales_resilience::GcraLimit`] constraints via GCRA.
+///
+/// Defaults to client IP partitioning via `request.ip()`; attach `ConnectInfo<SocketAddr>` or
+/// configure `trust_proxies` so callers do not collapse onto `0.0.0.0`.
 #[derive(Clone)]
 pub struct VaelThrottle {
     limits: Vec<GcraLimit>,
