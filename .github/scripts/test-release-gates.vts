@@ -125,9 +125,10 @@ function validateReleasePolicy(tree: Node): string[] {
   }
   const jobs = mapGet(tree, "jobs");
   if (jobs?.kind !== "map") return [...errors, "release jobs must be a mapping"];
+  const expectedJobs = ["audit-and-package", "check", "publish", "version"];
   const ids = jobs.entries.map(e => e.key).sort();
-  if (ids.join(",") !== "check,publish,version")
-    err(`release jobs must be exactly check,publish,version, found ${ids.join(",")}`);
+  if (ids.join(",") !== expectedJobs.join(","))
+    err(`release jobs must be exactly ${expectedJobs.join(",")}, found ${ids.join(",")}`);
   const jobOf = (id: string) => jobs.entries.find(e => e.key === id)?.value;
   for (const entry of jobs.entries) {
     const id = entry.key, job = entry.value;
@@ -144,7 +145,8 @@ function validateReleasePolicy(tree: Node): string[] {
       if (canonGuard(scalarValue(mapGet(job, "if")) ?? "") !== STRICT_GUARD)
         err(`privileged job ${id} must use the strict push+tag guard`);
       const needs = needsList(job).sort();
-      if (needs.join(",") !== "check,version") err(`privileged job ${id} must need exactly check and version`);
+      if (needs.join(",") !== "audit-and-package,check,version")
+        err(`privileged job ${id} must need exactly audit-and-package, check, and version`);
     }
     // Every checkout in the release workflow drops persisted credentials.
     for (const step of seqItems(mapGet(job, "steps"))) {
@@ -153,35 +155,52 @@ function validateReleasePolicy(tree: Node): string[] {
         if (scalarValue(mapGet(mapGet(step, "with"), "persist-credentials")) !== "false")
           err(`job ${id} checkout must set persist-credentials: false`);
       }
-      if (uses === "./.github/actions/setup-rust" && id === "publish") {
+      if (uses === "./.github/actions/setup-rust" && (id === "publish" || id === "version")) {
         if (scalarValue(mapGet(mapGet(step, "with"), "cache")) !== "false")
-          err("publish setup-rust must set cache: \"false\"");
+          err(`${id} setup-rust must set cache: "false"`);
       }
     }
   }
-  // check job: dry-run only, gated by deny + audit, locked, color never.
+  // audit-and-package job: prebuilt audit tools, gates, fmt, dry-run only, locked, color never.
+  const auditJob = jobOf("audit-and-package");
+  if (auditJob?.kind === "map") {
+    if (mapGet(auditJob, "if")) err("audit-and-package job must run on every trigger (no if guard)");
+    if (mapGet(mapGet(auditJob, "permissions"), "id-token")) err("audit-and-package job must not grant id-token");
+    const steps = seqItems(mapGet(auditJob, "steps"));
+    if (!steps.some(s => scalarValue(mapGet(s, "uses")) === "./.github/actions/setup-audit-tools"))
+      err("audit-and-package job must use ./.github/actions/setup-audit-tools");
+    const texts = runLines(auditJob);
+    const all = texts.map(t => t.text).join("\n");
+    if (!/vjs\s+\.github\/scripts\/check-action-pins\.vts/.test(all)) err("audit-and-package must run check-action-pins.vts");
+    if (!/vjs\s+\.github\/scripts\/check-msrv\.vts/.test(all)) err("audit-and-package must run check-msrv.vts");
+    if (!/vjs\s+\.github\/scripts\/test-release-gates\.vts/.test(all)) err("audit-and-package must run test-release-gates.vts");
+    if (!/cargo\s+fmt\b/.test(all)) err("audit-and-package must run cargo fmt");
+    if (!/cargo\s+deny\b[^\n]*\bcheck\b/.test(all) || !/cargo\s+deny\b[^\n]*--locked/.test(all))
+      err("audit-and-package must run locked cargo deny check");
+    if (!/cargo\s+audit\b/.test(all)) err("audit-and-package must run cargo audit");
+    if (!/cargo\s+audit\b[^\n]*--deny\s+yanked/.test(all)) err("audit-and-package must run cargo audit --deny yanked");
+    const dry = texts.filter(t => t.text.includes("cargo publish") && t.text.includes("--dry-run"));
+    if (!dry.length) err("audit-and-package must include a cargo publish --dry-run");
+    for (const t of dry) {
+      if (!t.text.includes("--locked")) err("audit-and-package dry-run must use --locked");
+      const stepEnv = envRecord(mapGet(t.step, "env"));
+      const jobEnv = envRecord(mapGet(auditJob, "env"));
+      if ((stepEnv.CARGO_TERM_COLOR ?? jobEnv.CARGO_TERM_COLOR) !== "never")
+        err("audit-and-package dry-run must set CARGO_TERM_COLOR=never");
+    }
+  } else err("missing audit-and-package job");
+  // check job: clippy, tests, doctests, and warning-denied docs.
   const checkJob = jobOf("check");
   if (checkJob?.kind === "map") {
     if (mapGet(checkJob, "if")) err("check job must run on every trigger (no if guard)");
-    const texts = runLines(checkJob);
-    const all = texts.map(t => t.text).join("\n");
     if (mapGet(mapGet(checkJob, "permissions"), "id-token")) err("check job must not grant id-token");
-    if (!/cargo\s+deny\b[^\n]*\bcheck\b/.test(all) || !/cargo\s+deny\b[^\n]*--locked/.test(all))
-      err("check job must run locked cargo deny check");
-    if (!/cargo\s+audit\b/.test(all)) err("check job must run cargo audit");
-    if (!/cargo\s+audit\b[^\n]*--deny\s+yanked/.test(all)) err("check job must run cargo audit --deny yanked");
-    if (!/cargo\s+fmt\b/.test(all)) err("check job must run cargo fmt");
+    const steps = seqItems(mapGet(checkJob, "steps"));
+    if (!steps.some(s => scalarValue(mapGet(s, "uses")) === "./.github/actions/setup-rust"))
+      err("check job must use ./.github/actions/setup-rust");
+    const all = runLines(checkJob).map(t => t.text).join("\n");
     if (!/cargo\s+clippy\b/.test(all)) err("check job must run cargo clippy");
     if (!/cargo\s+test\b/.test(all)) err("check job must run cargo test");
-    const dry = texts.filter(t => t.text.includes("cargo publish") && t.text.includes("--dry-run"));
-    if (!dry.length) err("check job must include a cargo publish --dry-run");
-    for (const t of dry) {
-      if (!t.text.includes("--locked")) err("check dry-run must use --locked");
-      const stepEnv = envRecord(mapGet(t.step, "env"));
-      const jobEnv = envRecord(mapGet(checkJob, "env"));
-      if ((stepEnv.CARGO_TERM_COLOR ?? jobEnv.CARGO_TERM_COLOR) !== "never")
-        err("check dry-run must set CARGO_TERM_COLOR=never");
-    }
+    if (!/cargo\s+doc\b/.test(all)) err("check job must run cargo doc");
   } else err("missing check job");
   // version job: annotated tag at GITHUB_SHA, on dev lineage, fetch-depth 0,
   // pinned Rust setup, publishes the raw version output.
@@ -228,8 +247,8 @@ function validateReleasePolicy(tree: Node): string[] {
   if (publishJob?.kind === "map") {
     if (canonGuard(scalarValue(mapGet(publishJob, "if")) ?? "") !== STRICT_GUARD)
       err("publish job must use the strict push+tag guard");
-    if (needsList(publishJob).sort().join(",") !== "check,version")
-      err("publish job must need check and version");
+    if (needsList(publishJob).sort().join(",") !== "audit-and-package,check,version")
+      err("publish job must need version, audit-and-package, and check");
     if (mapGet(publishJob, "environment")) err("publish job must not set a GitHub environment");
     if (scalarValue(mapGet(mapGet(publishJob, "permissions"), "id-token")) !== "write")
       err("publish job must grant id-token: write");
@@ -242,9 +261,13 @@ function validateReleasePolicy(tree: Node): string[] {
       err("publish job must use the pinned local setup-rust action");
     const authIdx = steps.findIndex(s => (scalarValue(mapGet(s, "uses")) ?? "").startsWith("rust-lang/crates-io-auth-action@"));
     if (authIdx < 0) err("publish job must exchange OIDC via crates-io-auth-action");
-    let real = 0, dry = 0;
+    let real = 0, dry = 0, sparseVaEl = false;
     steps.forEach((step, idx) => {
       const run = scalarValue(mapGet(step, "run")) ?? "";
+      if (run.includes("https://index.crates.io/va/el/$PACKAGE")) sparseVaEl = true;
+      if (run.includes("verify-sparse-index.vts") && !run.includes("https://index.crates.io/va/el/$PACKAGE")) {
+        err("sparse-index probe must use https://index.crates.io/va/el/$PACKAGE");
+      }
       for (const line of run.split("\n")) {
         if (isPublishInvocation(line)) {
           if (line.includes("--dry-run")) dry++;
@@ -263,6 +286,7 @@ function validateReleasePolicy(tree: Node): string[] {
         }
       }
     });
+    if (!sparseVaEl) err("publish job must probe https://index.crates.io/va/el/$PACKAGE");
     if (real !== 1) err(`publish job must contain exactly one real cargo publish, found ${real}`);
     if (dry !== 0) err("publish job must not contain a dry-run publish");
   } else err("missing publish job");
@@ -278,7 +302,7 @@ try {
   for (const name of readdirSync(join(root, ".github/actions")).sort())
     if (existsSync(join(root, ".github/actions", name, "action.yml")))
       realFiles.push(join(root, ".github/actions", name, "action.yml"));
-  if (realFiles.length !== 6) throw new Error(`expected six real workflow/composite YAML files, got ${realFiles.length}`);
+  if (realFiles.length !== 7) throw new Error(`expected seven real workflow/composite YAML files, got ${realFiles.length}`);
   let realPins = 0;
   const countUses = (node: Node): void => {
     if (node.kind === "scalar") return;
@@ -293,7 +317,7 @@ try {
     }
   };
   for (const f of realFiles) countUses(parseYaml(readFileSync(f, "utf8")));
-  if (realPins !== 11) throw new Error(`expected 11 real external action references, got ${realPins}`);
+  if (realPins !== 12) throw new Error(`expected 12 real external action references, got ${realPins}`);
   count++;
 
   // --- YAML 1.2 / pin fixtures (adapted from the db gate suite) ------------
@@ -705,9 +729,20 @@ runs:
     releaseText.replaceAll(strictGuardText, "startsWith(github.ref, 'refs/tags/v')"));
   policyFails("guard weakened to push-only",
     releaseText.replaceAll(strictGuardText, "github.event_name == 'push'"));
-  policyFails("publish needs dropped", releaseText.replace("needs: [check, version]", "needs: [check]"));
+  policyFails("publish needs dropped version",
+    releaseText.replace("needs: [version, audit-and-package, check]", "needs: [audit-and-package, check]"));
+  policyFails("publish needs dropped audit-and-package",
+    releaseText.replace("needs: [version, audit-and-package, check]", "needs: [version, check]"));
+  policyFails("publish needs dropped check",
+    releaseText.replace("needs: [version, audit-and-package, check]", "needs: [version, audit-and-package]"));
   policyFails("id-token write downgraded", releaseText.replace("id-token: write", "id-token: read"));
-  policyFails("publish cache re-enabled", releaseText.replace('cache: "false"', 'cache: "true"'));
+  policyFails("publish cache re-enabled",
+    releaseText.replace(
+      '      - uses: ./.github/actions/setup-rust\n        with:\n          cache: "false"\n\n      - uses: ./.github/actions/setup-vjs\n\n      # Package the clean tag archive',
+      '      - uses: ./.github/actions/setup-rust\n        with:\n          cache: "true"\n\n      - uses: ./.github/actions/setup-vjs\n\n      # Package the clean tag archive',
+    ));
+  policyFails("setup-audit-tools removed",
+    releaseText.replace("- uses: ./.github/actions/setup-audit-tools", "- run: echo skip"));
   policyFails("persist-credentials re-enabled",
     releaseText.replace("persist-credentials: false", "persist-credentials: true"));
   policyFails("real publish unlocked", releaseText.replace("cargo publish --locked --no-verify", "cargo publish --no-verify"));
@@ -726,6 +761,8 @@ runs:
   policyFails("audit deny yanked removed", releaseText.replace("--deny yanked", ""));
   policyFails("check dry-run turned real",
     releaseText.replace("cargo publish --dry-run --locked", "cargo publish --locked"));
+  policyFails("sparse-index prefix mutated",
+    releaseText.replace("https://index.crates.io/va/el/$PACKAGE", "https://index.crates.io/ne/ot/$PACKAGE"));
   policyFails("version output rewired",
     releaseText.replace("version: ${{ steps.tag.outputs.version }}", "version: ${{ github.ref_name }}"));
   policyFails("push tag trigger widened", releaseText.replace('tags: ["v*"]', 'tags: ["*"]'));
@@ -736,16 +773,16 @@ runs:
   const variantErrors = validateReleasePolicy(parseYaml(guardVariant));
   if (variantErrors.length) throw new Error(`equivalent guard variant rejected:\n${variantErrors.join("\n")}`);
   count++;
-  // Pure-AST mutations: grant the check job OIDC, and strip publish needs.
+  // Pure-AST mutations: grant pre-publish jobs OIDC, and strip publish needs.
   const clone = (): any => JSON.parse(JSON.stringify(releaseTree));
-  {
+  for (const preJobId of ["audit-and-package", "check"]) {
     const tree = clone();
     const jobsNode = mapGet(tree, "jobs")!;
-    const checkNode = jobsNode.entries.find((e: any) => e.key === "check")!.value;
-    checkNode.entries.push({ key: "permissions", value: { kind: "map", line: 1, entries: [
+    const targetNode = jobsNode.entries.find((e: any) => e.key === preJobId)!.value;
+    targetNode.entries.push({ key: "permissions", value: { kind: "map", line: 1, entries: [
       { key: "id-token", value: { kind: "scalar", value: "write", line: 1, comment: "" }, line: 1 },
     ] }, line: 1 });
-    if (!validateReleasePolicy(tree).length) throw new Error("AST mutation: check job id-token write not rejected");
+    if (!validateReleasePolicy(tree).length) throw new Error(`AST mutation: ${preJobId} id-token write not rejected`);
     count++;
   }
   {
@@ -755,8 +792,9 @@ runs:
     const needsEntry = publishNode.entries.find((e: any) => e.key === "needs");
     needsEntry.value = { kind: "seq", line: 1, items: [
       { kind: "scalar", value: "check", line: 1, comment: "" },
+      { kind: "scalar", value: "version", line: 1, comment: "" },
     ] };
-    if (!validateReleasePolicy(tree).length) throw new Error("AST mutation: publish needs [check] not rejected");
+    if (!validateReleasePolicy(tree).length) throw new Error("AST mutation: publish needs [check, version] not rejected");
     count++;
   }
   {

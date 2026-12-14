@@ -16,12 +16,14 @@ on:
       - "Cargo.lock"
       - "deny.toml"
       - ".github/workflows/audit.yml"
+      - ".github/actions/setup-audit-tools/action.yml"
   pull_request:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
       - "deny.toml"
       - ".github/workflows/audit.yml"
+      - ".github/actions/setup-audit-tools/action.yml"
   workflow_dispatch:
 
 permissions:
@@ -47,10 +49,11 @@ jobs:
 
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: audit-deny
+          cache: "false"
 
-      - name: Install cargo-deny 0.20.2
-        run: cargo install cargo-deny --version 0.20.2 --locked
+      - uses: ./.github/actions/setup-audit-tools
+        with:
+          tools: deny
 
       - name: Check advisories, licences, bans, and sources
         run: cargo deny --locked check
@@ -66,14 +69,15 @@ jobs:
 
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: audit-cargo-audit
+          cache: "false"
 
       # Pin the audit tool, not `latest`: a toolchain that changes without a
       # diff can turn the scheduled run red on its own. 0.22.x is the line that
       # loads advisories carrying CVSS 4.0 fields. 0.21.2 exits before scanning
       # on those, so the whole audit is dead rather than red.
-      - name: Install cargo-audit 0.22.2
-        run: cargo install cargo-audit --version 0.22.2 --locked
+      - uses: ./.github/actions/setup-audit-tools
+        with:
+          tools: audit
 
       # `cargo audit` reads no config file. An advisory ignore lives in
       # deny.toml with its reason and delete condition, and has to be repeated

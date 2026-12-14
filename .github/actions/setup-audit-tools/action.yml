@@ -1,0 +1,72 @@
+name: Setup Audit Tools
+description: Install pinned prebuilt cargo-deny and cargo-audit binaries verified by SHA-256.
+
+inputs:
+  tools:
+    description: Which audit tools to install (both, deny, or audit).
+    required: false
+    default: "both"
+
+runs:
+  using: composite
+  steps:
+    - name: Download and verify pinned audit tools
+      shell: bash
+      env:
+        TOOLS: ${{ inputs.tools }}
+      run: |
+        set -euo pipefail
+
+        tmp_dir="${RUNNER_TEMP}/audit-tools-download"
+        bin_dir="${RUNNER_TEMP}/audit-tools/bin"
+        mkdir -p "$tmp_dir" "$bin_dir"
+        trap 'rm -rf -- "$tmp_dir"' EXIT
+
+        install_deny() {
+          local version="0.20.2"
+          local stem="cargo-deny-${version}-x86_64-unknown-linux-musl"
+          local asset="${stem}.tar.gz"
+          local url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${version}/${asset}"
+          local expected_sha256="9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f"
+          local archive="${tmp_dir}/${asset}"
+
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$archive" "$url"
+          printf '%s  %s\n' "$expected_sha256" "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$bin_dir" --strip-components=1 "${stem}/cargo-deny"
+          chmod +x "${bin_dir}/cargo-deny"
+          test "$("${bin_dir}/cargo-deny" --version)" = "cargo-deny ${version}"
+        }
+
+        install_audit() {
+          local version="0.22.2"
+          local stem="cargo-audit-x86_64-unknown-linux-musl-v${version}"
+          local asset="${stem}.tgz"
+          local url="https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${version}/${asset}"
+          local expected_sha256="7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428"
+          local archive="${tmp_dir}/${asset}"
+
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$archive" "$url"
+          printf '%s  %s\n' "$expected_sha256" "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$bin_dir" --strip-components=1 "${stem}/cargo-audit"
+          chmod +x "${bin_dir}/cargo-audit"
+          test "$("${bin_dir}/cargo-audit" --version)" = "cargo-audit ${version}"
+        }
+
+        case "$TOOLS" in
+          both)
+            install_deny
+            install_audit
+            ;;
+          deny)
+            install_deny
+            ;;
+          audit)
+            install_audit
+            ;;
+          *)
+            echo "::error::unsupported tools selection: ${TOOLS} (expected both, deny, or audit)"
+            exit 1
+            ;;
+        esac
+
+        echo "$bin_dir" >> "$GITHUB_PATH"

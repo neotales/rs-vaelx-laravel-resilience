@@ -53,4 +53,5 @@ runs:
         workspaces: ${{ inputs.root }} -> target
         prefix-key: rust-1.100.0
         cache-bin: false
-        key: ${{ inputs.cache-key }}
+        shared-key: ${{ inputs.cache-key }}
+        env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG
