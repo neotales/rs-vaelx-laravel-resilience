@@ -12,58 +12,88 @@ By [x0craft](https://github.com/x0craft).
 
 ```sh
 cargo add vaelx-laravel-resilience
-cargo add laravel-rust --no-default-features
+cargo add laravel-rust@0.2 --no-default-features
 ```
 
 ## What you can do 🛡️
 
-**Guard queue jobs with jittered retries, circuit breakers, and bulkheads.** Attach `RetryBackoffMiddleware`, `CircuitBreakerMiddleware`, and `BulkheadMiddleware` directly to `#[job]` handlers, or wrap an entire queue driver with `ResilientQueueDriver`.
+**Guard queue jobs with jittered retries, circuit breakers, and bulkheads.** Attach `RetryBackoffMiddleware`, `CircuitBreakerMiddleware`, and `BulkheadMiddleware` to `#[job]` handlers, or wrap a `laravel::queue::Driver` in `ResilientQueueDriver`. Place `CircuitBreakerMiddleware` inside `RetryBackoffMiddleware` so job failures count before `RetryBackoffMiddleware` settles the attempt, and register named policies with `services.instance(registry)`.
 
-```rust,no_run
+```rust
 use std::time::Duration;
-use vaelx_laravel_resilience::{Delay, ErrorClass, RetryBackoffMiddleware};
+use vaelx_laravel_resilience::{
+    Bulkhead, BulkheadMiddleware, CircuitBreaker, CircuitBreakerMiddleware, Delay, ErrorClass,
+    ResilienceRegistry, RetryBackoffMiddleware,
+};
 
-let middleware = RetryBackoffMiddleware::new(
-    4,
-    Delay::JitteredExponential {
-        base: Duration::from_millis(25),
-        max: Duration::from_secs(2),
-    },
-)
-.with_classifier(|err| {
-    if err.to_string().contains("fatal") {
-        ErrorClass::Permanent
-    } else {
-        ErrorClass::Transient
-    }
-});
-# let _ = middleware;
+fn job_middleware() -> Result<
+    (
+        BulkheadMiddleware,
+        RetryBackoffMiddleware,
+        CircuitBreakerMiddleware,
+    ),
+    vaelx_laravel_resilience::InvalidPolicy,
+> {
+    let retry = RetryBackoffMiddleware::new(
+        4,
+        Delay::decorrelated_jitter(Duration::from_millis(25), Duration::from_secs(2)),
+    )
+    .with_classifier(|err| {
+        if err.to_string().contains("fatal") {
+            ErrorClass::Permanent
+        } else {
+            ErrorClass::Transient
+        }
+    });
+
+    let _registry = ResilienceRegistry::new()
+        .with_breaker("downstream", CircuitBreaker::new(5, Duration::from_secs(30))?)
+        .with_bulkhead("downstream", Bulkhead::new(16, 0));
+
+    Ok((
+        BulkheadMiddleware::named("downstream", Duration::from_secs(10)),
+        retry,
+        CircuitBreakerMiddleware::named("downstream", Duration::from_secs(30)),
+    ))
+}
 ```
 
-**Harden outbound HTTP calls.** Register `ResilienceServiceProvider` or build a `ResilientHttpClient` with decorrelated jitter, `Retry-After` capping, consecutive-failure circuit breaking, concurrency bulkheads, and explicit idempotency opt-in for unsafe methods such as `POST`.
+**Harden outbound HTTP calls.** Register `ResilienceServiceProvider` or build a `ResilientHttpClient` with decorrelated jitter, monotonic `budget_ms` deadlines, `Retry-After` capping, consecutive-failure circuit breaking, concurrency bulkheads, URL credential redaction, and explicit idempotency opt-in for `POST` and `PATCH`.
 
-```rust,no_run
-use vaelx_laravel_resilience::{HttpRetryConfig, ResilientHttpClient};
+```rust
+use vaelx_laravel_resilience::{HttpResilienceError, HttpRetryConfig, ResilientHttpClient};
 
-# async fn run() -> Result<(), Box<dyn std::error::Error>> {
-let client = ResilientHttpClient::new(HttpRetryConfig {
-    max_attempts: 3,
-    breaker_threshold: Some(5),
-    max_concurrency: Some(32),
-    ..HttpRetryConfig::default()
-})?;
+async fn health_check() -> Result<(), HttpResilienceError> {
+    let client = ResilientHttpClient::new(HttpRetryConfig {
+        max_attempts: 3,
+        breaker_threshold: Some(5),
+        max_concurrency: Some(32),
+        redirect_limit: Some(0),
+        ..HttpRetryConfig::default()
+    })?;
 
-let req = client.inner().get("https://example.test/health").build()?;
-let resp = client.send(req).await?;
-# let _ = resp;
-# Ok(())
-# }
+    let req = client.inner().get("https://example.test/health").build()?;
+    let resp = client.send(req).await?;
+    assert!(resp.status().is_success());
+    Ok(())
+}
 ```
 
-**Protect scheduled callbacks and HTTP routes.** Call `schedule.call_with_resilience(...)` for retry + breaker + bulkhead pipelines on `laravel::schedule::Schedule`, and enforce single or compound GCRA route quotas with `VaelThrottle` backed by memory or `CacheRateLimitStore`.
+**Throttle routes and protect scheduled tasks.** Enforce sequential GCRA route quotas with `VaelThrottle` backed by the bounded in-memory store or `CacheRateLimitStore` over any atomic CAS `laravel::cache::Store`, and run scheduled callbacks through `ResilientScheduleExt`. `VaelThrottle` defaults to client IP partitioning via `request.ip()`, so attach `ConnectInfo<SocketAddr>` or configure `trust_proxies` (otherwise callers fall back to `0.0.0.0`).
 
-Read [the resilience and throttling guide](docs/resilience-and-throttling.md) for queue driver wiring, schedule configuration, HTTP idempotency rules, and distributed cache throttling.
+```rust
+use std::time::Duration;
+use vaelx_laravel_resilience::{GcraLimit, InvalidPolicy, VaelThrottle};
+
+fn api_throttle() -> Result<VaelThrottle, InvalidPolicy> {
+    Ok(VaelThrottle::per_minute(60)
+        .and(GcraLimit::per(1_000, Duration::from_secs(86_400))?)
+        .bucket("api"))
+}
+```
+
+Read [the resilience and throttling guide](https://github.com/neotales/rs-vaelx-laravel-resilience/blob/dev/docs/resilience-and-throttling.md) for middleware ordering, queue driver write opt-in, schedule configuration, HTTP budget semantics, and distributed cache throttling.
 
 ## Licence
 
-[MIT](LICENSE.md)
+[MIT](https://github.com/neotales/rs-vaelx-laravel-resilience/blob/dev/LICENSE.md)

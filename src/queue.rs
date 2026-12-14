@@ -5,18 +5,18 @@ use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use laravel::queue::{Attempt, Driver, Middleware, Next, QueueSizes};
-use neotales_resilience::{BreakerState, Bulkhead, InvalidPolicy};
-use neotales_retry::{Delay, RetryPolicy};
+use neotales_resilience::{Bulkhead, CircuitBreaker};
+use neotales_retry::{Delay, RetryPolicy, RetryPolicyError};
 
 /// Error classification used by queue middleware and driver retry wrappers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorClass {
-    /// Transient error eligible for retry/backoff or breaker counting.
+    /// Transient error eligible for retry, backoff, or breaker counting.
     Transient,
-    /// Permanent error that should fail immediately without retrying.
+    /// Permanent error that should fail immediately without retrying or tripping breakers.
     Permanent,
 }
 
@@ -24,6 +24,10 @@ pub enum ErrorClass {
 pub type ErrorClassifier = Arc<dyn Fn(&laravel::Error) -> ErrorClass + Send + Sync>;
 
 static FALLBACK_RNG: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+/// Maximum number of backoff steps replayed by [`compute_delay`] to prevent quadratic work on
+/// large attempt counts.
+const MAX_DELAY_REPLAY_STEPS: u32 = 128;
 
 /// Draws a 64-bit random value from the OS CSPRNG for jittered backoff.
 #[must_use]
@@ -38,170 +42,17 @@ pub fn os_random_u64() -> u64 {
     }
 }
 
-#[derive(Debug)]
-struct BreakerInner {
-    state: BreakerState,
-    consecutive_failures: u32,
-    opened_at: Option<Instant>,
-    probe_in_flight: bool,
-}
-
-/// `Send`-safe consecutive-failure circuit breaker using [`neotales_resilience::BreakerState`].
-///
-/// Built for `laravel::queue::Middleware` and `laravel::schedule::Schedule::call`, whose futures
-/// must be `Send` (whereas `neotales_resilience::Pipeline::execute_async` currently boxes `!Send`
-/// futures).
-#[derive(Clone)]
-pub struct CircuitBreaker {
-    inner: Arc<std::sync::Mutex<BreakerInner>>,
-    threshold: u32,
-    break_for: Duration,
-}
-
-impl fmt::Debug for CircuitBreaker {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CircuitBreaker")
-            .field("state", &self.state())
-            .field("threshold", &self.threshold)
-            .field("break_for", &self.break_for)
-            .finish_non_exhaustive()
-    }
-}
-
-impl CircuitBreaker {
-    /// Builds a breaker opening after `threshold` consecutive failures and staying open for
-    /// `break_for`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`InvalidPolicy::ZeroThreshold`] when `threshold` is zero.
-    pub fn new(threshold: u32, break_for: Duration) -> Result<Self, InvalidPolicy> {
-        if threshold == 0 {
-            return Err(InvalidPolicy::ZeroThreshold);
-        }
-        Ok(Self {
-            inner: Arc::new(std::sync::Mutex::new(BreakerInner {
-                state: BreakerState::Closed,
-                consecutive_failures: 0,
-                opened_at: None,
-                probe_in_flight: false,
-            })),
-            threshold,
-            break_for,
-        })
-    }
-
-    /// Returns the current [`BreakerState`].
-    #[must_use]
-    pub fn state(&self) -> BreakerState {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .state
-    }
-
-    pub(crate) fn admit(&self) -> Option<BreakerProbe<'_>> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match guard.state {
-            BreakerState::Closed => Some(BreakerProbe {
-                breaker: self,
-                is_probe: false,
-                settled: false,
-            }),
-            BreakerState::Open => {
-                let elapsed = guard
-                    .opened_at
-                    .is_some_and(|t| t.elapsed() >= self.break_for);
-                if elapsed && !guard.probe_in_flight {
-                    guard.state = BreakerState::HalfOpen;
-                    guard.probe_in_flight = true;
-                    Some(BreakerProbe {
-                        breaker: self,
-                        is_probe: true,
-                        settled: false,
-                    })
-                } else {
-                    None
-                }
-            }
-            BreakerState::HalfOpen => {
-                if guard.probe_in_flight {
-                    None
-                } else {
-                    guard.probe_in_flight = true;
-                    Some(BreakerProbe {
-                        breaker: self,
-                        is_probe: true,
-                        settled: false,
-                    })
-                }
-            }
-        }
-    }
-
-    fn settle(&self, is_probe: bool, succeeded: bool, count_failure: bool) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if is_probe {
-            guard.probe_in_flight = false;
-        }
-        if succeeded {
-            guard.consecutive_failures = 0;
-            guard.state = BreakerState::Closed;
-            guard.opened_at = None;
-            return;
-        }
-        if !count_failure {
-            return;
-        }
-        guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
-        if is_probe || guard.consecutive_failures >= self.threshold {
-            guard.state = BreakerState::Open;
-            guard.opened_at = Some(Instant::now());
-            guard.consecutive_failures = 0;
-        }
-    }
-}
-
-pub(crate) struct BreakerProbe<'a> {
-    breaker: &'a CircuitBreaker,
-    is_probe: bool,
-    settled: bool,
-}
-
-impl BreakerProbe<'_> {
-    pub(crate) fn record_success(mut self) {
-        self.settled = true;
-        self.breaker.settle(self.is_probe, true, false);
-    }
-
-    pub(crate) fn record_failure(mut self, count_failure: bool) {
-        self.settled = true;
-        self.breaker.settle(self.is_probe, false, count_failure);
-    }
-}
-
-impl Drop for BreakerProbe<'_> {
-    fn drop(&mut self) {
-        if self.is_probe && !self.settled {
-            let mut guard = self
-                .breaker
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.probe_in_flight = false;
-        }
-    }
-}
-
 /// Container-managed registry storing named [`CircuitBreaker`] and [`Bulkhead`] policies
 /// so serializable `#[job]` structs can reference shared policies by name via
 /// [`CircuitBreakerMiddleware::named`] and [`BulkheadMiddleware::named`].
+///
+/// # Registration with `laravel-rust` 0.2
+///
+/// [`CircuitBreakerMiddleware::named`] and [`BulkheadMiddleware::named`] resolve bare
+/// `ResilienceRegistry` via `laravel::resolve::<ResilienceRegistry>()`. Register your populated
+/// registry directly using `services.instance(registry)` (because
+/// [`ResilienceServiceProvider`](crate::ResilienceServiceProvider) binds `Arc<ResilienceRegistry>`
+/// by default for 0.2 compatibility).
 #[derive(Default, Clone, Debug)]
 pub struct ResilienceRegistry {
     breakers: BTreeMap<String, CircuitBreaker>,
@@ -258,49 +109,47 @@ impl ResilienceRegistry {
     }
 }
 
-/// Computes the backoff delay for 1-based `attempt_number` under [`Delay`].
+/// Computes the backoff delay for 1-based `attempt_number` under [`Delay`] using a validated
+/// [`RetryPolicy`] delay sequence.
+///
+/// Replay steps are bounded at `128` to prevent unbounded work on large attempt numbers. If `delay`
+/// sets `max < base`, `base` is clamped to `max` so this infallible helper remains total.
 #[must_use]
 pub fn compute_delay(
     delay: Delay,
     attempt_number: u32,
     mut random: impl FnMut() -> u64,
 ) -> Duration {
-    let steps = attempt_number.max(1);
-    match delay {
-        Delay::Fixed(wait) => wait,
-        Delay::Exponential { base, max } => {
-            let mut wait = base.min(max);
-            for _ in 1..steps {
-                wait = wait.saturating_mul(2).min(max);
-            }
-            wait
-        }
-        Delay::JitteredExponential { base, max } => {
-            let mut previous: Option<Duration> = None;
-            let mut current = base.min(max);
-            for _ in 0..steps {
-                let ceiling = previous.map_or(base.saturating_mul(3), |p| p.saturating_mul(3));
-                current = between_duration(base, ceiling, &mut random).min(max);
-                previous = Some(current);
-            }
-            current
-        }
+    if let Delay::Fixed(wait) = delay {
+        return wait;
     }
+    let steps = attempt_number.clamp(1, MAX_DELAY_REPLAY_STEPS);
+    let policy = match RetryPolicy::new(steps, delay) {
+        Ok(policy) => policy,
+        Err(RetryPolicyError::MaxBelowBase { max, .. }) => {
+            let normalized = match delay {
+                Delay::Exponential { .. } => Delay::exponential(max, max),
+                Delay::JitteredExponential { .. } => Delay::decorrelated_jitter(max, max),
+                Delay::FullJitter { .. } => Delay::full_jitter(max, max),
+                other => other,
+            };
+            match RetryPolicy::new(steps, normalized) {
+                Ok(policy) => policy,
+                Err(_) => return Duration::ZERO,
+            }
+        }
+        Err(_) => return Duration::ZERO,
+    };
+    let mut sequence = policy.delays();
+    let mut current = Duration::ZERO;
+    for _ in 0..steps {
+        current = sequence.next_delay(&mut random);
+    }
+    current
 }
 
-fn between_duration(low: Duration, high: Duration, random: &mut impl FnMut() -> u64) -> Duration {
-    let floor = low.as_nanos();
-    let ceiling = high.as_nanos();
-    if ceiling <= floor {
-        return low;
-    }
-    let offset = u128::from(random()) % (ceiling - floor + 1);
-    let nanos = u64::try_from(floor + offset).unwrap_or(u64::MAX);
-    Duration::from_nanos(nanos)
-}
-
-/// Job [`Middleware`] applying [`neotales_retry::Delay`] (fixed, exponential, or jittered)
-/// before releasing transient failures back onto the queue.
+/// Job [`Middleware`] applying [`neotales_retry::Delay`] (fixed, exponential, decorrelated jitter,
+/// or full jitter) before releasing transient failures back onto the queue.
 ///
 /// Errors classified as [`ErrorClass::Permanent`] or attempts reaching `max_attempts` fail
 /// immediately via [`Attempt::fail`].
@@ -330,6 +179,20 @@ impl RetryBackoffMiddleware {
             delay,
             classifier: None,
         }
+    }
+
+    /// Creates validated retry middleware without coercing `0` attempts or `max < base`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RetryPolicyError`] when `max_attempts == 0` or `delay` has `max < base`.
+    pub fn try_new(max_attempts: u32, delay: Delay) -> Result<Self, RetryPolicyError> {
+        let _policy = RetryPolicy::new(max_attempts, delay)?;
+        Ok(Self {
+            max_attempts,
+            delay,
+            classifier: None,
+        })
     }
 
     /// Attaches a custom error classifier deciding transient vs permanent errors.
@@ -395,8 +258,18 @@ impl<T: Clone> Clone for PolicyLookup<T> {
 
 /// Job [`Middleware`] protecting job handlers with a shared [`CircuitBreaker`].
 ///
-/// When the breaker is open, the job is not executed and is released back onto the queue with
-/// `release_delay`.
+/// When the breaker is open or a half-open probe is already in flight, the job is not executed and
+/// is released back onto the queue with `release_delay`.
+///
+/// # Middleware ordering
+///
+/// Place `CircuitBreakerMiddleware` **inside** [`RetryBackoffMiddleware`] (for example
+/// `(BulkheadMiddleware, RetryBackoffMiddleware, CircuitBreakerMiddleware)`). In `laravel-rust`
+/// 0.2, [`RetryBackoffMiddleware`] (and any handler or inner middleware that calls
+/// [`Attempt::fail`] or [`Attempt::release`]) returns `Ok(())` to the outer middleware. If
+/// `CircuitBreakerMiddleware` wraps [`RetryBackoffMiddleware`], or wraps a handler that settles
+/// failures with `Ok(())`, those failures bypass failure counting and are treated as breaker
+/// successes.
 #[derive(Clone)]
 pub struct CircuitBreakerMiddleware {
     breaker: PolicyLookup<CircuitBreaker>,
@@ -427,6 +300,8 @@ impl CircuitBreakerMiddleware {
 
     /// Creates circuit-breaker middleware resolved by `name` from the container's
     /// [`ResilienceRegistry`].
+    ///
+    /// Register the [`ResilienceRegistry`] directly with `services.instance(registry)`.
     #[must_use]
     pub fn named(name: impl Into<String>, release_delay: Duration) -> Self {
         Self {
@@ -464,21 +339,25 @@ impl CircuitBreakerMiddleware {
 impl Middleware for CircuitBreakerMiddleware {
     async fn handle(self, attempt: &Attempt, next: Next) -> laravel::Result<()> {
         let breaker = self.resolve_breaker().await?;
-        let Some(probe) = breaker.admit() else {
+        let Ok(permit) = breaker.try_admit() else {
             attempt.release(self.release_delay);
             return Ok(());
         };
         match next.run().await {
             Ok(()) => {
-                probe.record_success();
+                let _ = permit.success();
                 Ok(())
             }
             Err(err) => {
-                let count_failure = !matches!(
+                let permanent = matches!(
                     self.classifier.as_ref().map(|c| c(&err)),
                     Some(ErrorClass::Permanent)
                 );
-                probe.record_failure(count_failure);
+                if permanent {
+                    permit.ignore();
+                } else {
+                    let _ = permit.failure();
+                }
                 Err(err)
             }
         }
@@ -496,7 +375,8 @@ pub struct BulkheadMiddleware {
 }
 
 impl BulkheadMiddleware {
-    /// Creates bulkhead middleware backed by `bulkhead`, releasing saturated jobs with `release_delay`.
+    /// Creates bulkhead middleware backed by `bulkhead`, releasing saturated jobs with
+    /// `release_delay`.
     #[must_use]
     pub fn new(bulkhead: Bulkhead, release_delay: Duration) -> Self {
         Self {
@@ -506,6 +386,8 @@ impl BulkheadMiddleware {
     }
 
     /// Creates bulkhead middleware resolved by `name` from the container's [`ResilienceRegistry`].
+    ///
+    /// Register the [`ResilienceRegistry`] directly with `services.instance(registry)`.
     #[must_use]
     pub fn named(name: impl Into<String>, release_delay: Duration) -> Self {
         Self {
@@ -541,13 +423,18 @@ impl Middleware for BulkheadMiddleware {
     }
 }
 
-/// Wraps any Laravel [`Driver`] with [`RetryPolicy`] around backend operations (`push`, `reserve`,
-/// `clear`, `bulk`, `sizes`).
+/// Wraps any Laravel [`Driver`] with [`RetryPolicy`] around safe backend reads (`sizes`), with
+/// explicit opt-in for retrying write mutations (`push`, `bulk`, `clear`).
+///
+/// By default (`allow_non_idempotent_writes = false`), only `sizes` retries transient failures.
+/// `push`, `bulk`, `clear`, and `reserve` execute once so partial batch commits, lost
+/// acknowledgements, and lease claims cannot duplicate, double-delete, or strand jobs.
 #[derive(Clone)]
 pub struct ResilientQueueDriver<D> {
     inner: D,
     policy: RetryPolicy,
     is_transient: Arc<dyn Fn(&laravel::Error) -> bool + Send + Sync>,
+    allow_non_idempotent_writes: bool,
 }
 
 impl<D: fmt::Debug> fmt::Debug for ResilientQueueDriver<D> {
@@ -555,18 +442,27 @@ impl<D: fmt::Debug> fmt::Debug for ResilientQueueDriver<D> {
         f.debug_struct("ResilientQueueDriver")
             .field("inner", &self.inner)
             .field("policy", &self.policy)
+            .field(
+                "allow_non_idempotent_writes",
+                &self.allow_non_idempotent_writes,
+            )
             .finish_non_exhaustive()
     }
 }
 
 impl<D> ResilientQueueDriver<D> {
-    /// Wraps `inner` with `policy`, retrying every driver error up to the policy's limits.
+    /// Wraps `inner` with `policy`, retrying read-only `sizes` queries on errors accepted by
+    /// `is_transient` (all errors by default; filter with [`Self::retry_if`]).
+    ///
+    /// Mutations (`push`, `bulk`, `clear`) and lease claims (`reserve`) execute once unless write
+    /// retries are explicitly enabled via [`Self::allow_non_idempotent_writes`].
     #[must_use]
     pub fn new(inner: D, policy: RetryPolicy) -> Self {
         Self {
             inner,
             policy,
             is_transient: Arc::new(|_| true),
+            allow_non_idempotent_writes: false,
         }
     }
 
@@ -578,6 +474,23 @@ impl<D> ResilientQueueDriver<D> {
     {
         self.is_transient = Arc::new(predicate);
         self
+    }
+
+    /// Opts write operations (`push`, `bulk`, `clear`) into [`RetryPolicy`] retries when `allow`
+    /// is `true`.
+    ///
+    /// Leave this `false` (the default) unless your backend deduplicates payloads and tolerates
+    /// replaying partially committed batches or clearing newly arrived jobs after a lost response.
+    #[must_use]
+    pub const fn allow_non_idempotent_writes(mut self, allow: bool) -> Self {
+        self.allow_non_idempotent_writes = allow;
+        self
+    }
+
+    /// Borrows the wrapped queue driver.
+    #[must_use]
+    pub const fn inner(&self) -> &D {
+        &self.inner
     }
 
     async fn run_retried<T, F, Fut>(&self, op: F) -> laravel::Result<T>
@@ -600,24 +513,143 @@ impl<D: Driver> Driver for ResilientQueueDriver<D> {
     type Job = D::Job;
 
     async fn push(&self, queue: &str, payload: String, delay: Duration) -> laravel::Result<()> {
-        self.run_retried(|| self.inner.push(queue, payload.clone(), delay))
-            .await
+        if self.allow_non_idempotent_writes {
+            self.run_retried(|| self.inner.push(queue, payload.clone(), delay))
+                .await
+        } else {
+            self.inner.push(queue, payload, delay).await
+        }
     }
 
     async fn reserve(&self, queues: &[String]) -> laravel::Result<Option<Self::Job>> {
-        self.run_retried(|| self.inner.reserve(queues)).await
+        self.inner.reserve(queues).await
     }
 
     async fn clear(&self, queue: &str) -> laravel::Result<u64> {
-        self.run_retried(|| self.inner.clear(queue)).await
+        if self.allow_non_idempotent_writes {
+            self.run_retried(|| self.inner.clear(queue)).await
+        } else {
+            self.inner.clear(queue).await
+        }
     }
 
     async fn bulk(&self, queue: &str, payloads: Vec<String>) -> laravel::Result<()> {
-        self.run_retried(|| self.inner.bulk(queue, payloads.clone()))
-            .await
+        if self.allow_non_idempotent_writes {
+            self.run_retried(|| self.inner.bulk(queue, payloads.clone()))
+                .await
+        } else {
+            self.inner.bulk(queue, payloads).await
+        }
     }
 
     async fn sizes(&self, queue: &str) -> laravel::Result<Option<QueueSizes>> {
         self.run_retried(|| self.inner.sizes(queue)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neotales_resilience::BreakerState;
+
+    #[test]
+    fn compute_delay_supports_all_delay_shapes_and_bounds_replay() {
+        let fixed = compute_delay(Delay::fixed(Duration::from_millis(25)), 5, || 0);
+        assert_eq!(fixed, Duration::from_millis(25));
+
+        let exp1 = compute_delay(
+            Delay::exponential(Duration::from_millis(10), Duration::from_millis(35)),
+            1,
+            || 0,
+        );
+        let exp2 = compute_delay(
+            Delay::exponential(Duration::from_millis(10), Duration::from_millis(35)),
+            2,
+            || 0,
+        );
+        let exp3 = compute_delay(
+            Delay::exponential(Duration::from_millis(10), Duration::from_millis(35)),
+            3,
+            || 0,
+        );
+        assert_eq!(exp1, Duration::from_millis(10));
+        assert_eq!(exp2, Duration::from_millis(20));
+        assert_eq!(exp3, Duration::from_millis(35));
+
+        let decorrelated_min = compute_delay(
+            Delay::decorrelated_jitter(Duration::from_millis(10), Duration::from_millis(100)),
+            1,
+            || 0,
+        );
+        let decorrelated_max = compute_delay(
+            Delay::decorrelated_jitter(Duration::from_millis(10), Duration::from_millis(100)),
+            1,
+            || u64::MAX,
+        );
+        assert_eq!(decorrelated_min, Duration::from_millis(10));
+        assert_eq!(decorrelated_max, Duration::from_millis(30));
+
+        let full_min = compute_delay(
+            Delay::full_jitter(Duration::from_millis(10), Duration::from_millis(100)),
+            2,
+            || 0,
+        );
+        let full_max = compute_delay(
+            Delay::full_jitter(Duration::from_millis(10), Duration::from_millis(100)),
+            2,
+            || u64::MAX,
+        );
+        assert_eq!(full_min, Duration::ZERO);
+        assert_eq!(full_max, Duration::from_millis(20));
+
+        // Large attempt counts must remain bounded rather than looping billions of times.
+        let huge = compute_delay(
+            Delay::decorrelated_jitter(Duration::from_millis(1), Duration::from_secs(5)),
+            u32::MAX,
+            || u64::MAX / 2,
+        );
+        assert!(huge <= Duration::from_secs(5));
+    }
+
+    #[test]
+    fn retry_backoff_try_new_validates_bounds() {
+        assert_eq!(
+            RetryBackoffMiddleware::try_new(0, Delay::fixed(Duration::from_millis(1))).unwrap_err(),
+            RetryPolicyError::ZeroAttempts
+        );
+        assert!(matches!(
+            RetryBackoffMiddleware::try_new(
+                2,
+                Delay::exponential(Duration::from_millis(50), Duration::from_millis(10)),
+            ),
+            Err(RetryPolicyError::MaxBelowBase { .. })
+        ));
+    }
+
+    #[test]
+    fn circuit_breaker_generation_blocks_stale_close_and_dropped_probe_readmits() {
+        let breaker = CircuitBreaker::new(1, Duration::ZERO).unwrap();
+
+        let in_flight_from_epoch_0 = breaker.try_admit().unwrap();
+        let tripper = breaker.try_admit().unwrap();
+        let _ = tripper.failure();
+        assert_eq!(breaker.state(), BreakerState::Open);
+
+        let probe_1 = breaker.try_admit().unwrap();
+        assert!(probe_1.is_probe());
+        assert_eq!(breaker.state(), BreakerState::HalfOpen);
+
+        // Stale completion from epoch 0 must not close the half-open breaker.
+        let _ = in_flight_from_epoch_0.success();
+        assert_eq!(breaker.state(), BreakerState::HalfOpen);
+        assert!(breaker.try_admit().is_err());
+
+        // Dropping an active half-open probe admits one replacement cleanly.
+        drop(probe_1);
+        let probe_2 = breaker.try_admit().unwrap();
+        assert!(probe_2.is_probe());
+        assert!(breaker.try_admit().is_err());
+        let _ = probe_2.success();
+        assert_eq!(breaker.state(), BreakerState::Closed);
     }
 }

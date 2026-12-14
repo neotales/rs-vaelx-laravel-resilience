@@ -12,8 +12,9 @@ use laravel::testing::{MakesConsoleRequests as _, RunsJobs as _};
 use vaelx_laravel_dbapi::{DbapiConfig, DbapiExt, DbapiFailedJobs, DbapiManager};
 use vaelx_laravel_resilience::{
     BreakerState, Bulkhead, BulkheadMiddleware, CircuitBreaker, CircuitBreakerMiddleware, Delay,
-    ErrorClass, ResilienceRegistry, ResilientQueueDriver, ResilientScheduleConfig,
-    ResilientScheduleExt as _, RetryBackoffMiddleware, RetryPolicy,
+    ErrorClass, HttpRetryConfig, ResilienceRegistry, ResilienceServiceProvider,
+    ResilientHttpClient, ResilientQueueDriver, ResilientScheduleConfig, ResilientScheduleExt as _,
+    RetryBackoffMiddleware, RetryPolicy,
 };
 
 fn test_app_key() -> String {
@@ -42,10 +43,7 @@ impl FlakySyncJob {
         let _ = self.id;
         RetryBackoffMiddleware::new(
             4,
-            Delay::JitteredExponential {
-                base: Duration::from_millis(5),
-                max: Duration::from_millis(20),
-            },
+            Delay::decorrelated_jitter(Duration::from_millis(5), Duration::from_millis(20)),
         )
         .with_classifier(|err| {
             if err.to_string().contains("fatal") {
@@ -220,87 +218,290 @@ async fn circuit_breaker_and_bulkhead_middleware_protect_workers() {
     assert_eq!(calls.0.load(Ordering::SeqCst), 1);
 }
 
+#[derive(Queueable)]
+struct OrderedRetryBreakerJob {
+    should_fail: bool,
+}
+
+#[job(name = "resilience_test.ordered_retry_breaker", tries = 5)]
+impl OrderedRetryBreakerJob {
+    fn middleware(
+        &self,
+    ) -> (
+        BulkheadMiddleware,
+        RetryBackoffMiddleware,
+        CircuitBreakerMiddleware,
+    ) {
+        let _ = self.should_fail;
+        (
+            BulkheadMiddleware::named("ordered", Duration::from_secs(10)),
+            RetryBackoffMiddleware::new(3, Delay::fixed(Duration::from_secs(5))),
+            CircuitBreakerMiddleware::named("ordered", Duration::from_secs(30)),
+        )
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        tokio::task::yield_now().await;
+        if self.should_fail {
+            Err(laravel::Error::msg("downstream 503"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[tokio::test]
-async fn resilient_queue_driver_retries_transient_driver_errors() {
-    struct FlakyDriver {
-        failures: AtomicUsize,
-    }
-    struct DummyJob;
+async fn circuit_breaker_inside_retry_backoff_middleware_counts_failures_correctly() {
+    let breaker = CircuitBreaker::new(1, Duration::from_secs(60)).expect("breaker");
+    let bulkhead = Bulkhead::new(4, 0);
+    let registry = ResilienceRegistry::new()
+        .with_breaker("ordered", breaker.clone())
+        .with_bulkhead("ordered", bulkhead);
 
-    impl ReservedJob for DummyJob {
-        fn queue(&self) -> &'static str {
-            "default"
-        }
-        fn payload(&self) -> &'static str {
-            "{}"
-        }
-        fn attempts(&self) -> u32 {
-            1
-        }
-        fn renew(&self) -> impl std::future::Future<Output = laravel::Result<Reservation>> + Send {
-            std::future::ready(Ok(Reservation::Held))
-        }
-        fn delete(&self) -> impl std::future::Future<Output = laravel::Result<Reservation>> + Send {
-            std::future::ready(Ok(Reservation::Held))
-        }
-        fn release(
-            &self,
-            _delay: Duration,
-        ) -> impl std::future::Future<Output = laravel::Result<Reservation>> + Send {
-            std::future::ready(Ok(Reservation::Held))
-        }
-    }
+    let app = Application::configure()
+        .with_env("APP_KEY", test_app_key())
+        .with_dbapi(DbapiConfig::sqlite_memory())
+        .with_services(move |services| {
+            services.instance(registry);
+        })
+        .create();
 
-    impl Driver for FlakyDriver {
-        type Job = DummyJob;
-
-        fn push(
-            &self,
-            _queue: &str,
-            _payload: String,
-            _delay: Duration,
-        ) -> impl std::future::Future<Output = laravel::Result<()>> + Send {
-            if self.failures.fetch_add(1, Ordering::SeqCst) < 2 {
-                return std::future::ready(Err(laravel::Error::msg("temporary connection reset")));
-            }
-            std::future::ready(Ok(()))
-        }
-
-        fn reserve(
-            &self,
-            _queues: &[String],
-        ) -> impl std::future::Future<Output = laravel::Result<Option<Self::Job>>> + Send {
-            std::future::ready(Ok(None))
-        }
-
-        fn clear(
-            &self,
-            _queue: &str,
-        ) -> impl std::future::Future<Output = laravel::Result<u64>> + Send {
-            std::future::ready(Ok(0))
-        }
-
-        fn sizes(
-            &self,
-            _queue: &str,
-        ) -> impl std::future::Future<Output = laravel::Result<Option<QueueSizes>>> + Send {
-            std::future::ready(Ok(Some(QueueSizes::default())))
-        }
-    }
-
-    let policy = RetryPolicy::new(3, Delay::Fixed(Duration::from_millis(2))).expect("policy");
-    let driver = ResilientQueueDriver::new(
-        FlakyDriver {
-            failures: AtomicUsize::new(0),
-        },
-        policy,
-    )
-    .retry_if(|err| err.to_string().contains("temporary"));
-
-    driver
-        .push("default", "{}".to_owned(), Duration::ZERO)
+    app.job(OrderedRetryBreakerJob { should_fail: true })
         .await
-        .expect("push succeeds on 3rd attempt");
+        .assert_released_after(Duration::from_secs(5));
+    assert_eq!(breaker.state(), BreakerState::Open);
+}
+
+#[derive(Debug)]
+struct DummyJob;
+
+impl ReservedJob for DummyJob {
+    fn queue(&self) -> &'static str {
+        "default"
+    }
+    fn payload(&self) -> &'static str {
+        "{}"
+    }
+    fn attempts(&self) -> u32 {
+        1
+    }
+    fn renew(&self) -> impl std::future::Future<Output = laravel::Result<Reservation>> + Send {
+        std::future::ready(Ok(Reservation::Held))
+    }
+    fn delete(&self) -> impl std::future::Future<Output = laravel::Result<Reservation>> + Send {
+        std::future::ready(Ok(Reservation::Held))
+    }
+    fn release(
+        &self,
+        _delay: Duration,
+    ) -> impl std::future::Future<Output = laravel::Result<Reservation>> + Send {
+        std::future::ready(Ok(Reservation::Held))
+    }
+}
+
+#[derive(Default)]
+struct RecordingQueueDriver {
+    push_calls: AtomicUsize,
+    bulk_calls: AtomicUsize,
+    clear_calls: AtomicUsize,
+    reserve_calls: AtomicUsize,
+    sizes_calls: AtomicUsize,
+    stored_jobs: std::sync::Mutex<Vec<String>>,
+    fail_push_until: usize,
+    fail_bulk_after_prefix: bool,
+    fail_clear_after_delete: bool,
+    fail_reserve: bool,
+    fail_sizes_until: usize,
+}
+
+impl Driver for RecordingQueueDriver {
+    type Job = DummyJob;
+
+    fn push(
+        &self,
+        _queue: &str,
+        payload: String,
+        _delay: Duration,
+    ) -> impl std::future::Future<Output = laravel::Result<()>> + Send {
+        let call = self.push_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call <= self.fail_push_until {
+            return std::future::ready(Err(laravel::Error::msg("lost push ack")));
+        }
+        self.stored_jobs.lock().unwrap().push(payload);
+        std::future::ready(Ok(()))
+    }
+
+    fn reserve(
+        &self,
+        _queues: &[String],
+    ) -> impl std::future::Future<Output = laravel::Result<Option<Self::Job>>> + Send {
+        self.reserve_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_reserve {
+            return std::future::ready(Err(laravel::Error::msg("temporary reserve failure")));
+        }
+        std::future::ready(Ok(None))
+    }
+
+    fn clear(
+        &self,
+        _queue: &str,
+    ) -> impl std::future::Future<Output = laravel::Result<u64>> + Send {
+        self.clear_calls.fetch_add(1, Ordering::SeqCst);
+        let mut jobs = self.stored_jobs.lock().unwrap();
+        let cleared = u64::try_from(jobs.len()).unwrap_or(u64::MAX);
+        jobs.clear();
+        if self.fail_clear_after_delete {
+            // Simulate a newly arriving job right after backend delete before ACK loss.
+            jobs.push("new-arrival".to_owned());
+            return std::future::ready(Err(laravel::Error::msg("lost clear ack")));
+        }
+        std::future::ready(Ok(cleared))
+    }
+
+    fn bulk(
+        &self,
+        _queue: &str,
+        payloads: Vec<String>,
+    ) -> impl std::future::Future<Output = laravel::Result<()>> + Send {
+        self.bulk_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_bulk_after_prefix {
+            if let Some(first) = payloads.into_iter().next() {
+                self.stored_jobs.lock().unwrap().push(first);
+            }
+            return std::future::ready(Err(laravel::Error::msg(
+                "temporary bulk error after first commit",
+            )));
+        }
+        self.stored_jobs.lock().unwrap().extend(payloads);
+        std::future::ready(Ok(()))
+    }
+
+    fn sizes(
+        &self,
+        _queue: &str,
+    ) -> impl std::future::Future<Output = laravel::Result<Option<QueueSizes>>> + Send {
+        let call = self.sizes_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call <= self.fail_sizes_until {
+            return std::future::ready(Err(laravel::Error::msg("temporary read reset")));
+        }
+        std::future::ready(Ok(Some(QueueSizes::default())))
+    }
+}
+
+#[derive(Clone, Default)]
+struct SharedRecordingDriver(Arc<RecordingQueueDriver>);
+
+impl Driver for SharedRecordingDriver {
+    type Job = DummyJob;
+
+    fn push(
+        &self,
+        queue: &str,
+        payload: String,
+        delay: Duration,
+    ) -> impl std::future::Future<Output = laravel::Result<()>> + Send {
+        self.0.push(queue, payload, delay)
+    }
+
+    fn reserve(
+        &self,
+        queues: &[String],
+    ) -> impl std::future::Future<Output = laravel::Result<Option<Self::Job>>> + Send {
+        self.0.reserve(queues)
+    }
+
+    fn clear(&self, queue: &str) -> impl std::future::Future<Output = laravel::Result<u64>> + Send {
+        self.0.clear(queue)
+    }
+
+    fn bulk(
+        &self,
+        queue: &str,
+        payloads: Vec<String>,
+    ) -> impl std::future::Future<Output = laravel::Result<()>> + Send {
+        self.0.bulk(queue, payloads)
+    }
+
+    fn sizes(
+        &self,
+        queue: &str,
+    ) -> impl std::future::Future<Output = laravel::Result<Option<QueueSizes>>> + Send {
+        self.0.sizes(queue)
+    }
+}
+
+#[tokio::test]
+async fn resilient_queue_driver_retries_safe_reads_only_by_default_and_gates_writes() {
+    let policy = RetryPolicy::new(3, Delay::fixed(Duration::from_millis(2))).expect("policy");
+
+    // 1. Default mode: retries `sizes` (safe read), forwards mutations once.
+    let inner = Arc::new(RecordingQueueDriver {
+        fail_push_until: 5,
+        fail_bulk_after_prefix: true,
+        fail_clear_after_delete: true,
+        fail_reserve: true,
+        fail_sizes_until: 2,
+        ..RecordingQueueDriver::default()
+    });
+    inner
+        .stored_jobs
+        .lock()
+        .unwrap()
+        .push("preexisting".to_owned());
+
+    let driver = ResilientQueueDriver::new(SharedRecordingDriver(Arc::clone(&inner)), policy)
+        .retry_if(|err| err.to_string().contains("temporary") || err.to_string().contains("lost"));
+
+    // Read-only `sizes` retries until 3rd attempt succeeds.
+    assert!(driver.sizes("default").await.unwrap().is_some());
+    assert_eq!(inner.sizes_calls.load(Ordering::SeqCst), 3);
+
+    // `push`, `bulk`, `clear`, and `reserve` each execute once and return their original error.
+    let push_err = driver
+        .push("default", "job-a".to_owned(), Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert!(push_err.to_string().contains("lost push ack"));
+    assert_eq!(inner.push_calls.load(Ordering::SeqCst), 1);
+
+    let bulk_err = driver
+        .bulk("default", vec!["batch-1".to_owned(), "batch-2".to_owned()])
+        .await
+        .unwrap_err();
+    assert!(bulk_err.to_string().contains("temporary bulk error"));
+    assert_eq!(inner.bulk_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *inner.stored_jobs.lock().unwrap(),
+        vec!["preexisting".to_owned(), "batch-1".to_owned()]
+    );
+
+    let clear_err = driver.clear("default").await.unwrap_err();
+    assert!(clear_err.to_string().contains("lost clear ack"));
+    assert_eq!(inner.clear_calls.load(Ordering::SeqCst), 1);
+    // The job that arrived after clear was NOT deleted by a blind second retry!
+    assert_eq!(
+        *inner.stored_jobs.lock().unwrap(),
+        vec!["new-arrival".to_owned()]
+    );
+
+    let reserve_err = driver.reserve(&["default".to_owned()]).await.unwrap_err();
+    assert!(reserve_err.to_string().contains("temporary reserve"));
+    assert_eq!(inner.reserve_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Explicit opt-in retries `push` when `allow_non_idempotent_writes(true)`.
+    let opt_in_inner = Arc::new(RecordingQueueDriver {
+        fail_push_until: 2,
+        ..RecordingQueueDriver::default()
+    });
+    let opt_in =
+        ResilientQueueDriver::new(SharedRecordingDriver(Arc::clone(&opt_in_inner)), policy)
+            .allow_non_idempotent_writes(true)
+            .retry_if(|err| err.to_string().contains("lost"));
+    opt_in
+        .push("default", "opt-in-job".to_owned(), Duration::ZERO)
+        .await
+        .expect("opted-in push succeeds on 3rd attempt");
+    assert_eq!(opt_in_inner.push_calls.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -309,10 +510,7 @@ async fn schedule_call_resilient_retries_transient_failures_to_success() {
     let attempts_task = Arc::clone(&attempts);
     let policy = RetryPolicy::new(
         3,
-        Delay::JitteredExponential {
-            base: Duration::from_millis(5),
-            max: Duration::from_millis(15),
-        },
+        Delay::decorrelated_jitter(Duration::from_millis(5), Duration::from_millis(15)),
     )
     .expect("valid policy");
     let config = ResilientScheduleConfig::new(policy).with_classifier(|err| {
@@ -347,4 +545,36 @@ async fn schedule_call_resilient_retries_transient_failures_to_success() {
 
     app.command("schedule:run").await.assert_successful();
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn service_provider_and_laravel_reqwest_types_are_interchangeable() {
+    let custom_reqwest: laravel::http::client::reqwest::Client =
+        laravel::http::client::reqwest::Client::builder()
+            .redirect(laravel::http::client::reqwest::redirect::Policy::none())
+            .retry(laravel::http::client::reqwest::retry::never())
+            .build()
+            .expect("laravel re-exported reqwest client");
+
+    let provider = ResilienceServiceProvider::new(HttpRetryConfig {
+        max_attempts: 2,
+        redirect_limit: Some(0),
+        ..HttpRetryConfig::default()
+    })
+    .with_client(custom_reqwest);
+
+    let app = Application::configure()
+        .with_env("APP_KEY", test_app_key())
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .create();
+
+    let resolved = app.resolve::<ResilientHttpClient>().await;
+    let built_req: laravel::http::client::reqwest::Request = resolved
+        .inner()
+        .get("http://127.0.0.1:9/health")
+        .build()
+        .expect("interchangeable reqwest Request");
+    assert_eq!(built_req.method(), laravel::http::Method::GET);
 }

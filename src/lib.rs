@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Retry, backoff, circuit-breaker, and bulkhead policies for `laravel-rust` queues,
-//! schedules, and outbound HTTP calls using `neotales-retry`, `neotales-resilience`, and
-//! `neotales-resilience-http`.
+//! schedules, outbound HTTP calls, and HTTP route throttling using `neotales-retry`,
+//! `neotales-resilience`, and `neotales-resilience-http`.
 
 pub mod http;
 mod queue;
@@ -12,14 +12,18 @@ pub use http::{
     HttpResilienceError, HttpRetryConfig, ResilienceServiceProvider, ResilientHttpClient,
 };
 pub use neotales_resilience::{
-    BreakerState, Bulkhead, GcraRateLimiter, InMemoryRateLimitStore,
-    InvalidPolicy as PolicyInvalid, Quota, RateLimit, RateLimitError, RateLimitStore,
-    TooManyAttempts,
+    BreakerPermit, BreakerRejected, BreakerState, Bulkhead, CircuitBreaker, GcraLimit,
+    GcraLimit as RateLimit, GcraRateLimiter, InMemoryRateLimitStore, InMemoryStoreLimits,
+    InvalidPolicy, ManualWallClock, Quota, RateLimitDecision, RateLimitError, RateLimitSleeper,
+    RateLimitStore, RateLimitStoreError, SequentialCause, SequentialDecision, SystemWallClock,
+    TooManyAttempts, WallClock,
 };
-pub use neotales_retry::{Delay, InvalidPolicy, RetryPolicy};
+pub use neotales_retry::{
+    Delay, DelaySequence, RetryDecision, RetryOptions, RetryPolicy, RetryPolicyError,
+};
 pub use queue::{
-    BulkheadMiddleware, CircuitBreaker, CircuitBreakerMiddleware, ErrorClass, ErrorClassifier,
-    ResilienceRegistry, ResilientQueueDriver, RetryBackoffMiddleware, compute_delay, os_random_u64,
+    BulkheadMiddleware, CircuitBreakerMiddleware, ErrorClass, ErrorClassifier, ResilienceRegistry,
+    ResilientQueueDriver, RetryBackoffMiddleware, compute_delay, os_random_u64,
 };
 pub use schedule::{
     ResilientScheduleConfig, ResilientScheduleExt, run_with_pipeline, run_with_retry_policy,

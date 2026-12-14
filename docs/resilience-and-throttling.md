@@ -1,36 +1,38 @@
 # Resilience and throttling guide
 
-`vaelx-laravel-resilience` integrates `neotales-retry`, `neotales-resilience`, and `neotales-resilience-http` with `laravel-rust` without using `unsafe` code (`#![forbid(unsafe_code)]`).
+`vaelx-laravel-resilience` integrates `neotales-retry`, `neotales-resilience`, and `neotales-resilience-http` with `laravel-rust` (`#![forbid(unsafe_code)]`, with zero `sqlx` dependencies).
 
 ## Queue middleware and resilient drivers
 
-- **`RetryBackoffMiddleware`**: Retries transient job failures inside `laravel::queue::Middleware` using `Delay::JitteredExponential`, OS CSPRNG jitter (`os_random_u64`), optional total budgets, and an `ErrorClassifier` so permanent errors fail immediately without wasting attempts.
-- **`CircuitBreakerMiddleware`**: Wraps a `Send`-safe `CircuitBreaker` (`Closed` / `Open` / `HalfOpen` with half-open probe tracking) around job execution.
-- **`BulkheadMiddleware`**: Bounds concurrent job execution with `neotales_resilience::Bulkhead`.
-- **`ResilienceRegistry`**: Shares named `RetryPolicy`, `CircuitBreaker`, and `Bulkhead` instances across jobs and workers.
-- **`ResilientQueueDriver`**: Wraps any `laravel::queue::Driver` so `push`, `later`, `pop`, `ack`, `release`, and `fail` calls retry transient backend failures under a `RetryPolicy`.
+- **`RetryBackoffMiddleware`**: Retries transient job failures inside `laravel::queue::Middleware` using `neotales_retry::Delay` (`Delay::fixed`, `Delay::exponential`, `Delay::decorrelated_jitter`, or `Delay::full_jitter`), OS CSPRNG jitter (`os_random_u64`), and an optional `ErrorClassifier` so permanent errors fail immediately via `Attempt::fail`. Queue job middleware has no wall-clock retry budget and is constructed inline per job rather than looked up from `ResilienceRegistry`.
+- **`CircuitBreakerMiddleware`**: Guards job execution with a `Send`-safe `neotales_resilience::CircuitBreaker` (`Closed`, `Open`, or `HalfOpen` with monotonic generation-checked `BreakerPermit` admissions). Place `CircuitBreakerMiddleware` inside `RetryBackoffMiddleware` (for example `(BulkheadMiddleware, RetryBackoffMiddleware, CircuitBreakerMiddleware)`). Because `RetryBackoffMiddleware` (and any handler or inner middleware calling `Attempt::fail` or `Attempt::release`) returns `Ok(())`, wrapping `RetryBackoffMiddleware` inside `CircuitBreakerMiddleware` bypasses breaker failure counting and settles failed jobs as breaker successes.
+- **`BulkheadMiddleware`**: Bounds concurrent job execution with `neotales_resilience::Bulkhead`, releasing saturated jobs back to the queue immediately.
+- **`ResilienceRegistry`**: Stores named `CircuitBreaker` and `Bulkhead` instances across jobs and workers. In `laravel-rust` 0.2, `CircuitBreakerMiddleware::named` and `BulkheadMiddleware::named` resolve bare `ResilienceRegistry`, so register your populated registry directly with `services.instance(registry)` rather than relying on `ResilienceServiceProvider`'s `Arc<ResilienceRegistry>` singleton.
+- **`ResilientQueueDriver`**: Wraps `push`, `reserve`, `clear`, `bulk`, and `sizes` on any `laravel::queue::Driver` (it does not wrap `later`, `pop`, `ack`, `release`, `fail`, or returned `ReservedJob` handles). By default (`allow_non_idempotent_writes = false`), only read-only `sizes` retries transient failures under `RetryPolicy`. `push`, `bulk`, `clear`, and `reserve` forward once so partial batch commits, lost acknowledgements, and lease claims do not duplicate, double-delete, or strand jobs. Opt `push`, `bulk`, and `clear` into retries with `.allow_non_idempotent_writes(true)` only when your backend deduplicates safely, and filter non-transient backend failures with `.retry_if(...)`.
 
 ## Scheduled tasks
 
 `ResilientScheduleExt` adds two helpers on `laravel::schedule::Schedule`:
 
-- **`call_resilient(name, policy, handler)`**: Retries transient errors under `RetryPolicy` with OS CSPRNG jitter.
-- **`call_with_resilience(name, config, handler)`**: Wraps callbacks in `ResilientScheduleConfig` (optional `Bulkhead`, optional `CircuitBreaker`, `RetryPolicy`, per-attempt Tokio timeout, and `ErrorClassifier`).
+- **`call_resilient(name, policy, handler)`**: Retries every error (`|_| true`) under `RetryPolicy` with `os_random_u64` and `tokio::time::sleep`.
+- **`call_with_resilience(name, config, handler)`**: Executes callbacks through `ResilientScheduleConfig` in order (`Bulkhead`, then `CircuitBreaker`, then `RetryPolicy` with optional per-attempt Tokio timeout and `ErrorClassifier`). Permanent errors skip retries and release the breaker permit neutrally via `BreakerPermit::ignore`.
 
 ## Outbound HTTP resilience
 
-`ResilientHttpClient` replaces unjittered backoff with:
+`ResilientHttpClient` hardens outbound `reqwest` 0.13 calls:
 
-- **Idempotency enforcement**: Only idempotent HTTP methods (with cloneable/rewindable bodies) retry automatically. Unsafe methods such as `POST` require explicit opt-in via `send_with_idempotency(req, true)` or `HttpRetryConfig::allow_non_idempotent = true`.
-- **Server `Retry-After` capping**: Honors `Retry-After` on retryable statuses (`429`, `503`, etc.) up to `max_retry_after_ms`.
-- **Circuit breaking and bulkheads**: Rejects requests fast with `HttpResilienceError::BreakerOpen` or `HttpResilienceError::BulkheadFull` when downstream services degrade.
-- **Laravel container integration**: `ResilienceServiceProvider::new(HttpRetryConfig::default())` registers `ResilientHttpClient` and `Arc<ResilienceRegistry>` as singletons.
+- **Idempotency enforcement**: Only idempotent HTTP methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, and `DELETE`) with cloneable bodies retry automatically. Unsafe methods such as `POST` and `PATCH` execute once unless callers opt in via `send_with_idempotency(req, true)` or `HttpRetryConfig::allow_non_idempotent = true`. Non-cloneable streaming bodies execute once.
+- **Monotonic call budgets**: `HttpRetryConfig::budget_ms` enforces a single monotonic deadline through response headers across attempts and retry sleeps (including single-attempt and streaming calls). Each attempt's timeout is capped by remaining budget, waits that exceed remaining budget are refused (returning the last response or error), discarded retry responses are dropped before sleeping, and waking past the deadline cancels the next dispatch.
+- **Server `Retry-After` capping**: Honors `Retry-After` on retryable statuses (`408`, `429`, `5xx`) up to `max_retry_after_ms` without mutating exponential backoff state.
+- **Circuit breaking, bulkheads, and local error isolation**: Rejects calls fast with `HttpResilienceError::BreakerOpen` or `HttpResilienceError::BulkheadFull`. Local `reqwest` builder and redirect policy errors never retry or trip the circuit breaker (including one-shot requests).
+- **Secret redaction and TLS setup**: `HttpResilienceError::Transport` strips URLs with `reqwest::Error::without_url()` so embedded credentials and query tokens never surface in `Debug` or `Display`. `ResilientHttpClient`'s `Debug` implementation omits the inner `reqwest::Client`. Owned clients built via `ResilientHttpClient::new` or `ResilientHttpClient::with_builder` install the `rustls` `ring` provider if no process provider exists yet, disable nested `reqwest` retries (`reqwest::retry::never()`), and apply `HttpRetryConfig::redirect_limit`. Caller-supplied `reqwest::Client` instances keep their own transport policies.
+- **Laravel container integration**: `ResilienceServiceProvider::new(HttpRetryConfig::default())` registers `ResilientHttpClient` and `Arc<ResilienceRegistry>` as singletons, and supports `.with_client(client)` and `.with_client_builder(|builder| ...)` to customize redirect and transport settings.
 
 ## GCRA rate limiting (`VaelThrottle`)
 
 `VaelThrottle` implements `laravel::http::Middleware` backed by `neotales_resilience::GcraRateLimiter`:
 
-- Constructors: `per_second`, `per_minute`, `per_hour`, `per_day`, `try_per`, and compound `.and(RateLimit)` quotas (automatically refunding earlier buckets if a stricter later quota denies).
-- Partition keys: defaults to client IP, or override with `.global()`, `.by("partition")`, `.by_fn(|req| ...)`, and `.bucket("name")`.
-- Backing store: defaults to a process-wide `InMemoryRateLimitStore`, or swap in `.with_store(Arc::new(CacheRateLimitStore::new(cache_store)))` for CAS-backed distributed rate limiting over any `laravel::cache::Store` (keys are SHA-256 hashed with a `"rate_limit:"` prefix).
-- Response headers: adds `x-ratelimit-limit` and `x-ratelimit-remaining` on allowed responses (keeping the tightest remaining value across stacked throttles), and returns `429 Too Many Requests` JSON with `Retry-After`, `x-ratelimit-limit`, `x-ratelimit-remaining: 0`, and `x-ratelimit-reset` when denied.
+- **Constructors and sequential evaluation**: `per_second`, `per_minute`, `per_hour`, `per_day`, `try_per`, and `.and(GcraLimit)` evaluate quotas sequentially via `GcraRateLimiter::attempt_sequential` (deduplicating identical constraints and sorting from shortest or tightest to longest). Earlier accepted charges stay consumed if a later constraint denies or errors; no refund is attempted.
+- **Partition keys**: Defaults to client IP via `request.ip()`, or override with `.global()`, `.by("partition")`, `.by_fn(|req| ...)`, and `.bucket("name")`. Unlike Laravel's `Throttle` (which partitions authenticated users first), `VaelThrottle` defaults to IP-only partitioning. Attach `ConnectInfo<SocketAddr>` or configure `MiddlewareConfig::trust_proxies` so `request.ip()` does not collapse all callers onto `0.0.0.0`. Partition, bucket, capacity, and exact nanosecond span are length-prefixed and hashed with versioned SHA-256 (`vt1:` + 64 hex characters).
+- **Backing store**: Defaults to the bounded `InMemoryRateLimitStore` (`10_000` live entries by default, failing closed on capacity without evicting active debt). For distributed quotas, swap in `.with_store(Arc::new(CacheRateLimitStore::new(cache_store)))` backed by a `laravel::cache::Store` that implements atomic `compare_and_swap` (such as `DbapiCacheStore`; never use `DiscardStore` or non-CAS stores) and participants sharing a Unix-nanosecond clock domain with bounded skew. `CacheRateLimitStore` hashes keys with full 256-bit SHA-256, pads non-zero TTLs up to whole seconds plus 1 second so 1-second-resolution stores keep live debt across second boundaries, and redacts raw backend errors.
+- **Response headers**: Adds `x-ratelimit-limit` and `x-ratelimit-remaining` on allowed responses (preserving the lowest remaining count across stacked throttles), and returns `429 Too Many Requests` JSON with `Retry-After`, `x-ratelimit-limit`, `x-ratelimit-remaining: 0`, and `x-ratelimit-reset` when denied.

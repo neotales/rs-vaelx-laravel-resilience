@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use laravel::schedule::{Schedule, Task};
-use neotales_resilience::Bulkhead;
+use neotales_resilience::{Bulkhead, CircuitBreaker};
 use neotales_retry::RetryPolicy;
 
-use crate::queue::{CircuitBreaker, ErrorClass, ErrorClassifier, os_random_u64};
+use crate::queue::{ErrorClass, ErrorClassifier, os_random_u64};
 
 /// Resilience policy bundle applied to scheduled callbacks via
 /// [`ResilientScheduleExt::call_with_resilience`].
@@ -114,7 +114,7 @@ where
 ///
 /// # Errors
 ///
-/// Returns the operation error on permanent or exhausted failure, or a rejection/timeout error
+/// Returns the operation error on permanent or exhausted failure, or a rejection or timeout error
 /// when blocked by a breaker, bulkhead, or attempt timeout.
 pub async fn run_with_pipeline<T, F, Fut>(
     config: &ResilientScheduleConfig,
@@ -134,9 +134,9 @@ where
         None
     };
 
-    let probe =
+    let breaker_permit =
         if let Some(breaker) = &config.breaker {
-            Some(breaker.admit().ok_or_else(|| {
+            Some(breaker.try_admit().map_err(|_| {
                 laravel::Error::msg("scheduled task rejected: circuit breaker open")
             })?)
         } else {
@@ -169,15 +169,19 @@ where
 
     match result {
         Ok(value) => {
-            if let Some(probe) = probe {
-                probe.record_success();
+            if let Some(permit) = breaker_permit {
+                let _ = permit.success();
             }
             Ok(value)
         }
         Err(err) => {
-            if let Some(probe) = probe {
-                let count = !matches!(classifier.map(|c| c(&err)), Some(ErrorClass::Permanent));
-                probe.record_failure(count);
+            if let Some(permit) = breaker_permit {
+                let permanent = matches!(classifier.map(|c| c(&err)), Some(ErrorClass::Permanent));
+                if permanent {
+                    permit.ignore();
+                } else {
+                    let _ = permit.failure();
+                }
             }
             Err(err)
         }
@@ -233,5 +237,43 @@ impl ResilientScheduleExt for Schedule {
             async move { run_with_pipeline(&config, &handler).await }
         });
         task.name(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neotales_resilience::BreakerState;
+    use neotales_retry::Delay;
+
+    #[tokio::test]
+    async fn pipeline_ignores_permanent_errors_and_trips_on_transient_errors() {
+        let breaker = CircuitBreaker::new(1, Duration::from_secs(30)).unwrap();
+        let policy = RetryPolicy::new(3, Delay::fixed(Duration::from_millis(1))).unwrap();
+        let config = ResilientScheduleConfig::new(policy)
+            .with_breaker(breaker.clone())
+            .with_classifier(|err| {
+                if err.to_string().contains("fatal") {
+                    ErrorClass::Permanent
+                } else {
+                    ErrorClass::Transient
+                }
+            });
+
+        let err = run_with_pipeline(&config, || async {
+            Err::<(), _>(laravel::Error::msg("fatal config error"))
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("fatal"));
+        assert_eq!(breaker.state(), BreakerState::Closed);
+
+        let transient_err = run_with_pipeline(&config, || async {
+            Err::<(), _>(laravel::Error::msg("transient socket timeout"))
+        })
+        .await
+        .unwrap_err();
+        assert!(transient_err.to_string().contains("transient"));
+        assert_eq!(breaker.state(), BreakerState::Open);
     }
 }

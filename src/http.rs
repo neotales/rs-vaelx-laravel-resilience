@@ -7,16 +7,57 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use laravel::container::Registrar;
 use laravel::foundation::ServiceProvider;
-use neotales_resilience::{Bulkhead, InvalidPolicy};
+use neotales_resilience::{BreakerPermit, Bulkhead, CircuitBreaker, InvalidPolicy};
 use neotales_resilience_http::{may_retry_method, retry_after, retry_status};
-use neotales_retry::{Delay, RetryPolicy};
+use neotales_retry::{Delay, DelaySequence, RetryPolicy, RetryPolicyError};
 use serde::{Deserialize, Serialize};
 
-use crate::queue::{CircuitBreaker, ResilienceRegistry, os_random_u64};
+use crate::queue::{ResilienceRegistry, os_random_u64};
+
+#[allow(deprecated)] // Matches laravel-rust's ring provider choice to avoid aws-lc-rs C builds.
+fn ensure_rustls_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
+fn scrub_reqwest_error(err: reqwest::Error) -> HttpResilienceError {
+    HttpResilienceError::Transport(err.without_url())
+}
+
+fn is_local_or_policy_error(err: &HttpResilienceError) -> bool {
+    match err {
+        HttpResilienceError::InvalidRetryPolicy(_)
+        | HttpResilienceError::InvalidPolicy(_)
+        | HttpResilienceError::BreakerOpen
+        | HttpResilienceError::BulkheadFull => true,
+        HttpResilienceError::Transport(inner) => inner.is_builder() || inner.is_redirect(),
+        HttpResilienceError::Timeout => false,
+    }
+}
+
+fn budget_fits(deadline: Option<tokio::time::Instant>, wait: Duration) -> bool {
+    deadline.is_none_or(|dl| {
+        tokio::time::Instant::now()
+            .checked_add(wait)
+            .is_some_and(|wake| wake < dl)
+    })
+}
+
+fn budget_expired(deadline: Option<tokio::time::Instant>) -> bool {
+    deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl)
+}
+
+async fn sleep_within_budget(deadline: Option<tokio::time::Instant>, wait: Duration) -> bool {
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+    }
+    !budget_expired(deadline)
+}
 
 /// Declarative configuration for [`ResilientHttpClient`] (deserializable from `neotales-config`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,19 +67,20 @@ pub struct HttpRetryConfig {
     pub max_attempts: u32,
     /// Base delay in milliseconds before the first retry.
     pub base_delay_ms: u64,
-    /// Maximum delay cap in milliseconds for exponential/jittered backoff.
+    /// Maximum delay cap in milliseconds for exponential and jittered backoff.
     pub max_delay_ms: u64,
     /// Uses [`Delay::JitteredExponential`] when `true`, or deterministic [`Delay::Exponential`].
     pub jittered: bool,
-    /// Optional total elapsed wall-clock budget across all attempts and waits.
+    /// Optional total elapsed wall-clock budget across all attempts and waits (through response
+    /// headers).
     pub budget_ms: Option<u64>,
-    /// Optional per-attempt HTTP timeout in milliseconds.
+    /// Optional per-attempt HTTP timeout in milliseconds (capped by remaining budget).
     pub attempt_timeout_ms: Option<u64>,
     /// Honors HTTP `Retry-After` headers on retryable responses (`429`, `503`, etc.).
     pub respect_retry_after: bool,
     /// Maximum `Retry-After` delay accepted from a server, in milliseconds.
     pub max_retry_after_ms: u64,
-    /// Allows retrying non-idempotent HTTP methods (such as `POST` / `PATCH`) when `true`.
+    /// Allows retrying non-idempotent HTTP methods (such as `POST` and `PATCH`) when `true`.
     /// Defaults to `false` so callers must opt in explicitly.
     pub allow_non_idempotent: bool,
     /// Optional consecutive-failure circuit breaker threshold.
@@ -47,6 +89,9 @@ pub struct HttpRetryConfig {
     pub breaker_open_ms: Option<u64>,
     /// Optional maximum concurrent outbound requests enforced by [`Bulkhead`].
     pub max_concurrency: Option<usize>,
+    /// Optional redirect limit for owned clients built by [`ResilientHttpClient::new`] or
+    /// [`ResilientHttpClient::with_builder`]. Set `Some(0)` to disable following redirects.
+    pub redirect_limit: Option<usize>,
 }
 
 impl Default for HttpRetryConfig {
@@ -64,6 +109,7 @@ impl Default for HttpRetryConfig {
             breaker_threshold: None,
             breaker_open_ms: None,
             max_concurrency: None,
+            redirect_limit: None,
         }
     }
 }
@@ -73,16 +119,17 @@ impl HttpRetryConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`neotales_retry::InvalidPolicy`] when `max_attempts` is `0`.
-    pub fn retry_policy(&self) -> Result<RetryPolicy, neotales_retry::InvalidPolicy> {
+    /// Returns [`RetryPolicyError`] when `max_attempts` is `0` or `max_delay_ms < base_delay_ms`
+    /// with a non-zero `base_delay_ms`.
+    pub fn retry_policy(&self) -> Result<RetryPolicy, RetryPolicyError> {
         let base = Duration::from_millis(self.base_delay_ms);
-        let max = Duration::from_millis(self.max_delay_ms.max(self.base_delay_ms));
+        let max = Duration::from_millis(self.max_delay_ms);
         let delay = if base.is_zero() {
-            Delay::Fixed(Duration::ZERO)
+            Delay::fixed(Duration::ZERO)
         } else if self.jittered {
-            Delay::JitteredExponential { base, max }
+            Delay::decorrelated_jitter(base, max)
         } else {
-            Delay::Exponential { base, max }
+            Delay::exponential(base, max)
         };
         let policy = RetryPolicy::new(self.max_attempts, delay)?;
         Ok(match self.budget_ms {
@@ -95,17 +142,18 @@ impl HttpRetryConfig {
 /// Errors returned by [`ResilientHttpClient`].
 #[derive(Debug)]
 pub enum HttpResilienceError {
-    /// Retry policy configuration was invalid (`max_attempts == 0`).
-    InvalidRetryPolicy(neotales_retry::InvalidPolicy),
-    /// Resilience policy configuration was invalid (for example zero breaker threshold).
+    /// Retry policy configuration was invalid (`max_attempts == 0` or `max < base`).
+    InvalidRetryPolicy(RetryPolicyError),
+    /// Resilience policy configuration was invalid (for example zero breaker threshold or zero
+    /// concurrency).
     InvalidPolicy(InvalidPolicy),
     /// The circuit breaker is currently open and rejected the call.
     BreakerOpen,
     /// The concurrency bulkhead is saturated and shed the request.
     BulkheadFull,
-    /// An attempt exceeded `attempt_timeout_ms`.
+    /// An attempt or the overall wall-clock budget timed out.
     Timeout,
-    /// Underlying `reqwest` transport or request-building failure.
+    /// Underlying `reqwest` transport or request-building failure (with URL stripped).
     Transport(reqwest::Error),
 }
 
@@ -124,8 +172,8 @@ impl fmt::Display for HttpResilienceError {
 
 impl std::error::Error for HttpResilienceError {}
 
-impl From<neotales_retry::InvalidPolicy> for HttpResilienceError {
-    fn from(value: neotales_retry::InvalidPolicy) -> Self {
+impl From<RetryPolicyError> for HttpResilienceError {
+    fn from(value: RetryPolicyError) -> Self {
         Self::InvalidRetryPolicy(value)
     }
 }
@@ -138,13 +186,13 @@ impl From<InvalidPolicy> for HttpResilienceError {
 
 impl From<reqwest::Error> for HttpResilienceError {
     fn from(value: reqwest::Error) -> Self {
-        Self::Transport(value)
+        scrub_reqwest_error(value)
     }
 }
 
 /// Outbound HTTP client enforcing jittered retries, `Retry-After` capping, circuit breaking,
-/// bulkhead load shedding, and idempotency checks.
-#[derive(Clone, Debug)]
+/// bulkhead load shedding, monotonic call budgets, and idempotency checks.
+#[derive(Clone)]
 pub struct ResilientHttpClient {
     client: reqwest::Client,
     config: HttpRetryConfig,
@@ -153,25 +201,91 @@ pub struct ResilientHttpClient {
     bulkhead: Option<Bulkhead>,
 }
 
+impl fmt::Debug for ResilientHttpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResilientHttpClient")
+            .field("config", &self.config)
+            .field("policy", &self.policy)
+            .field("breaker", &self.breaker)
+            .field("bulkhead", &self.bulkhead)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ResilientHttpClient {
-    /// Builds a new [`ResilientHttpClient`] using a default `reqwest::Client`.
+    /// Builds a new [`ResilientHttpClient`] using an owned `reqwest::Client`.
+    ///
+    /// Installs the `rustls` `ring` crypto provider if no process-wide provider is configured yet,
+    /// disables `reqwest`'s built-in protocol retry layer so [`ResilientHttpClient`] remains the
+    /// single retry coordinator, and applies [`HttpRetryConfig::redirect_limit`].
     ///
     /// # Errors
     ///
-    /// Returns [`HttpResilienceError::InvalidPolicy`] when `config` contains invalid zero bounds.
+    /// Returns [`HttpResilienceError`] when `config` has invalid bounds or `reqwest::Client`
+    /// construction fails.
     pub fn new(config: HttpRetryConfig) -> Result<Self, HttpResilienceError> {
-        Self::with_client(reqwest::Client::new(), config)
+        Self::with_builder(config, |builder| builder)
+    }
+
+    /// Builds a new [`ResilientHttpClient`] by customizing the [`reqwest::ClientBuilder`].
+    ///
+    /// Installs the `rustls` `ring` crypto provider if needed, sets `reqwest::retry::never()`,
+    /// applies [`HttpRetryConfig::redirect_limit`], and then runs `configure`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpResilienceError`] when `config` has invalid bounds or `reqwest::Client`
+    /// construction fails.
+    pub fn with_builder(
+        config: HttpRetryConfig,
+        configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Result<Self, HttpResilienceError> {
+        let (policy, breaker, bulkhead) = Self::build_policies(&config)?;
+        ensure_rustls_provider();
+        let mut builder = reqwest::Client::builder().retry(reqwest::retry::never());
+        builder = match config.redirect_limit {
+            Some(0) => builder.redirect(reqwest::redirect::Policy::none()),
+            Some(limit) => builder.redirect(reqwest::redirect::Policy::limited(limit)),
+            None => builder,
+        };
+        let client = configure(builder).build().map_err(scrub_reqwest_error)?;
+        Ok(Self {
+            client,
+            config,
+            policy,
+            breaker,
+            bulkhead,
+        })
     }
 
     /// Wraps an existing `reqwest::Client` with `config` resilience policies.
     ///
+    /// Caller-supplied `reqwest::Client` instances keep their own TLS, redirect, and
+    /// `reqwest::retry` settings (prefer `.retry(reqwest::retry::never())` when constructing the
+    /// inner client to avoid nested protocol retries).
+    ///
     /// # Errors
     ///
-    /// Returns [`HttpResilienceError::InvalidPolicy`] when `config` contains invalid zero bounds.
+    /// Returns [`HttpResilienceError`] when `config` contains invalid bounds such as
+    /// `max_attempts == 0`, `max_delay_ms < base_delay_ms`, `breaker_threshold == Some(0)`, or
+    /// `max_concurrency == Some(0)`.
     pub fn with_client(
         client: reqwest::Client,
         config: HttpRetryConfig,
     ) -> Result<Self, HttpResilienceError> {
+        let (policy, breaker, bulkhead) = Self::build_policies(&config)?;
+        Ok(Self {
+            client,
+            config,
+            policy,
+            breaker,
+            bulkhead,
+        })
+    }
+
+    fn build_policies(
+        config: &HttpRetryConfig,
+    ) -> Result<(RetryPolicy, Option<CircuitBreaker>, Option<Bulkhead>), HttpResilienceError> {
         let policy = config.retry_policy()?;
         let breaker = match config.breaker_threshold {
             Some(threshold) => {
@@ -180,16 +294,16 @@ impl ResilientHttpClient {
             }
             None => None,
         };
-        let bulkhead = config
-            .max_concurrency
-            .map(|max| Bulkhead::new(max.max(1), 0));
-        Ok(Self {
-            client,
-            config,
-            policy,
-            breaker,
-            bulkhead,
-        })
+        let bulkhead = match config.max_concurrency {
+            Some(0) => {
+                return Err(HttpResilienceError::InvalidPolicy(
+                    InvalidPolicy::ZeroThreshold,
+                ));
+            }
+            Some(max) => Some(Bulkhead::new(max, 0)),
+            None => None,
+        };
+        Ok((policy, breaker, bulkhead))
     }
 
     /// Borrows the underlying `reqwest::Client`.
@@ -204,13 +318,14 @@ impl ResilientHttpClient {
         &self.config
     }
 
-    /// Sends `request` using method-based idempotency detection (`GET`/`HEAD`/`PUT`/`DELETE`/etc.).
+    /// Sends `request` using method-based idempotency detection (`GET`, `HEAD`, `PUT`, `DELETE`,
+    /// `OPTIONS`, and `TRACE`).
     ///
     /// # Errors
     ///
-    /// Returns [`HttpResilienceError`] if the breaker/bulkhead rejects the call, the request times
-    /// out, or transport fails. Non-2xx HTTP responses are returned once retries finish or when a
-    /// status is not retryable.
+    /// Returns [`HttpResilienceError`] if the breaker or bulkhead rejects the call, the request or
+    /// call budget times out, or transport fails. Non-2xx HTTP responses are returned once retries
+    /// finish, when a status is not retryable, or when a retry wait exceeds the remaining budget.
     pub async fn send(
         &self,
         request: reqwest::Request,
@@ -238,162 +353,166 @@ impl ResilientHttpClient {
             None => None,
         };
 
-        let mut probe = match &self.breaker {
-            Some(breaker) => Some(breaker.admit().ok_or(HttpResilienceError::BreakerOpen)?),
+        let breaker_permit = match &self.breaker {
+            Some(breaker) => Some(
+                breaker
+                    .try_admit()
+                    .map_err(|_| HttpResilienceError::BreakerOpen)?,
+            ),
             None => None,
         };
 
+        self.run_retry_loop(request, idempotent, breaker_permit)
+            .await
+    }
+
+    async fn run_retry_loop(
+        &self,
+        mut request: reqwest::Request,
+        idempotent: bool,
+        mut breaker_permit: Option<BreakerPermit>,
+    ) -> Result<reqwest::Response, HttpResilienceError> {
         let body_rewindable = request.try_clone().is_some();
         let method_safe = may_retry_method(request.method(), body_rewindable);
-        let can_retry_request =
+        let mut can_retry_request =
             method_safe || (body_rewindable && (idempotent || self.config.allow_non_idempotent));
-
         let max_attempts = if can_retry_request {
             self.config.max_attempts.max(1)
         } else {
             1
         };
 
-        let started = Instant::now();
-        let budget = self.config.budget_ms.map(Duration::from_millis);
-        let mut previous_wait: Option<Duration> = None;
+        let deadline = self
+            .config
+            .budget_ms
+            .and_then(|ms| tokio::time::Instant::now().checked_add(Duration::from_millis(ms)));
+        let mut delays = self.policy.delays();
         let mut attempt = 0_u32;
 
         loop {
             attempt += 1;
-            let current_req = match request.try_clone() {
-                Some(req) => req,
-                None if attempt == 1 => {
-                    // Single non-cloneable request: execute once directly.
-                    return self.execute_once(request, probe.take()).await;
-                }
-                None => {
-                    return Err(HttpResilienceError::BreakerOpen);
+            let attempt_timeout = match self.effective_attempt_timeout(deadline, attempt) {
+                Ok(timeout) => timeout,
+                Err(timeout_err) => {
+                    Self::settle_failure(breaker_permit.take());
+                    return Err(timeout_err);
                 }
             };
 
-            match self.execute_attempt(current_req).await {
+            let (current_req, next_request) = if attempt < max_attempts && can_retry_request {
+                if let Some(cloned) = request.try_clone() {
+                    (cloned, Some(request))
+                } else {
+                    can_retry_request = false;
+                    (request, None)
+                }
+            } else {
+                can_retry_request = false;
+                (request, None)
+            };
+
+            match self.execute_attempt(current_req, attempt_timeout).await {
                 Ok(resp) => {
                     let status = resp.status();
-                    if retry_status(status) && can_retry_request && attempt < max_attempts {
-                        if let Some(limit) = budget
-                            && started.elapsed() >= limit
-                        {
-                            if let Some(p) = probe.take() {
-                                p.record_failure(true);
-                            }
+                    if retry_status(status)
+                        && can_retry_request
+                        && let Some(saved_req) = next_request
+                    {
+                        let wait = self.next_wait(&mut delays, Some(&resp));
+                        if !budget_fits(deadline, wait) {
+                            Self::settle_failure(breaker_permit.take());
                             return Ok(resp);
                         }
-                        let wait = self.next_wait(previous_wait, Some(&resp));
-                        previous_wait = Some(wait);
-                        if !wait.is_zero() {
-                            tokio::time::sleep(wait).await;
+                        // Drop discarded response before sleeping so the upstream connection is
+                        // released while backing off.
+                        drop(resp);
+                        if !sleep_within_budget(deadline, wait).await {
+                            Self::settle_failure(breaker_permit.take());
+                            return Err(HttpResilienceError::Timeout);
                         }
+                        request = saved_req;
                         continue;
                     }
-                    if let Some(p) = probe.take() {
-                        if retry_status(status) {
-                            p.record_failure(true);
-                        } else {
-                            p.record_success();
-                        }
+                    if retry_status(status) {
+                        Self::settle_failure(breaker_permit.take());
+                    } else {
+                        Self::settle_success(breaker_permit.take());
                     }
                     return Ok(resp);
                 }
                 Err(err) => {
-                    let retryable = can_retry_request
-                        && attempt < max_attempts
-                        && !matches!(
-                            err,
-                            HttpResilienceError::InvalidRetryPolicy(_)
-                                | HttpResilienceError::InvalidPolicy(_)
-                                | HttpResilienceError::BreakerOpen
-                                | HttpResilienceError::BulkheadFull
-                        )
-                        && budget.is_none_or(|limit| started.elapsed() < limit);
-                    if !retryable {
-                        if let Some(p) = probe.take() {
-                            p.record_failure(true);
-                        }
+                    if is_local_or_policy_error(&err) {
+                        Self::settle_ignore(breaker_permit.take());
                         return Err(err);
                     }
-                    let wait = self.next_wait(previous_wait, None);
-                    previous_wait = Some(wait);
-                    if !wait.is_zero() {
-                        tokio::time::sleep(wait).await;
+                    if !can_retry_request || attempt >= max_attempts {
+                        Self::settle_failure(breaker_permit.take());
+                        return Err(err);
                     }
+                    let Some(saved_req) = next_request else {
+                        Self::settle_failure(breaker_permit.take());
+                        return Err(err);
+                    };
+                    let wait = self.next_wait(&mut delays, None);
+                    if !budget_fits(deadline, wait) || !sleep_within_budget(deadline, wait).await {
+                        Self::settle_failure(breaker_permit.take());
+                        return Err(err);
+                    }
+                    request = saved_req;
                 }
             }
         }
     }
 
-    async fn execute_once(
+    fn effective_attempt_timeout(
         &self,
-        request: reqwest::Request,
-        probe: Option<crate::queue::BreakerProbe<'_>>,
-    ) -> Result<reqwest::Response, HttpResilienceError> {
-        match self.execute_attempt(request).await {
-            Ok(resp) => {
-                if let Some(p) = probe {
-                    if retry_status(resp.status()) {
-                        p.record_failure(true);
-                    } else {
-                        p.record_success();
+        deadline: Option<tokio::time::Instant>,
+        attempt: u32,
+    ) -> Result<Option<Duration>, HttpResilienceError> {
+        let configured = self.config.attempt_timeout_ms.map(Duration::from_millis);
+        let remaining = match deadline {
+            Some(dl) => {
+                let now = tokio::time::Instant::now();
+                let rem = if attempt == 1 {
+                    dl.saturating_duration_since(now)
+                } else {
+                    let Some(rem) = dl.checked_duration_since(now) else {
+                        return Err(HttpResilienceError::Timeout);
+                    };
+                    if rem.is_zero() {
+                        return Err(HttpResilienceError::Timeout);
                     }
-                }
-                Ok(resp)
+                    rem
+                };
+                Some(rem)
             }
-            Err(err) => {
-                if let Some(p) = probe {
-                    p.record_failure(true);
-                }
-                Err(err)
-            }
-        }
+            None => None,
+        };
+        Ok(match (configured, remaining) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        })
     }
 
     async fn execute_attempt(
         &self,
         request: reqwest::Request,
+        attempt_timeout: Option<Duration>,
     ) -> Result<reqwest::Response, HttpResilienceError> {
         let fut = self.client.execute(request);
-        match self.config.attempt_timeout_ms {
-            Some(ms) => tokio::time::timeout(Duration::from_millis(ms), fut)
+        match attempt_timeout {
+            Some(limit) => tokio::time::timeout(limit, fut)
                 .await
                 .map_err(|_| HttpResilienceError::Timeout)?
-                .map_err(HttpResilienceError::Transport),
-            None => fut.await.map_err(HttpResilienceError::Transport),
+                .map_err(scrub_reqwest_error),
+            None => fut.await.map_err(scrub_reqwest_error),
         }
     }
 
-    fn next_wait(&self, previous: Option<Duration>, resp: Option<&reqwest::Response>) -> Duration {
-        let base = Duration::from_millis(self.config.base_delay_ms);
-        let max = Duration::from_millis(self.config.max_delay_ms.max(self.config.base_delay_ms));
-        let computed = if base.is_zero() {
-            Duration::ZERO
-        } else if self.config.jittered {
-            let ceiling = previous.map_or_else(
-                || base.saturating_mul(3),
-                |last| last.saturating_mul(3).max(base),
-            );
-            let floor_ns = base.as_nanos();
-            let ceil_ns = ceiling.as_nanos();
-            let chosen = if ceil_ns <= floor_ns {
-                base
-            } else {
-                let offset = u128::from(os_random_u64()) % (ceil_ns - floor_ns + 1);
-                let nanos = u64::try_from(floor_ns + offset).unwrap_or(u64::MAX);
-                Duration::from_nanos(nanos)
-            };
-            chosen.min(max)
-        } else {
-            let next = previous.map_or(base, |last| last.saturating_mul(2));
-            next.min(max)
-        };
-
-        // Keep `self.policy` validated and referenced for callers inspecting retry config.
-        let _ = &self.policy;
-
+    fn next_wait(&self, delays: &mut DelaySequence, resp: Option<&reqwest::Response>) -> Duration {
+        let computed = delays.next_delay(os_random_u64);
         if self.config.respect_retry_after
             && let Some(r) = resp
             && let Some(server_wait) = retry_after(
@@ -406,29 +525,107 @@ impl ResilientHttpClient {
         }
         computed
     }
+
+    fn settle_success(permit: Option<BreakerPermit>) {
+        if let Some(permit) = permit {
+            let _ = permit.success();
+        }
+    }
+
+    fn settle_failure(permit: Option<BreakerPermit>) {
+        if let Some(permit) = permit {
+            let _ = permit.failure();
+        }
+    }
+
+    fn settle_ignore(permit: Option<BreakerPermit>) {
+        if let Some(permit) = permit {
+            permit.ignore();
+        }
+    }
 }
 
-/// Laravel [`ServiceProvider`] registering [`ResilientHttpClient`] and [`ResilienceRegistry`]
+#[derive(Clone, Default)]
+enum ProviderClient {
+    #[default]
+    Default,
+    Custom(reqwest::Client),
+    Builder(Arc<dyn Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder + Send + Sync>),
+}
+
+/// Laravel [`ServiceProvider`] registering [`ResilientHttpClient`] and `Arc<ResilienceRegistry>`
 /// singletons in the application container.
-#[derive(Debug, Clone, Default)]
+///
+/// For `laravel-rust` 0.2 compatibility, [`ResilienceRegistry`] lookup by
+/// [`CircuitBreakerMiddleware::named`](crate::CircuitBreakerMiddleware::named) and
+/// [`BulkheadMiddleware::named`](crate::BulkheadMiddleware::named) requires registering the
+/// populated registry directly via `services.instance(registry)`.
+#[derive(Clone, Default)]
 pub struct ResilienceServiceProvider {
     http_config: HttpRetryConfig,
+    client: ProviderClient,
+}
+
+impl fmt::Debug for ResilienceServiceProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mode = match &self.client {
+            ProviderClient::Default => "default",
+            ProviderClient::Custom(_) => "custom_client",
+            ProviderClient::Builder(_) => "custom_builder",
+        };
+        f.debug_struct("ResilienceServiceProvider")
+            .field("http_config", &self.http_config)
+            .field("client_mode", &mode)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ResilienceServiceProvider {
     /// Creates a provider registering a [`ResilientHttpClient`] configured by `http_config`.
     #[must_use]
     pub const fn new(http_config: HttpRetryConfig) -> Self {
-        Self { http_config }
+        Self {
+            http_config,
+            client: ProviderClient::Default,
+        }
+    }
+
+    /// Configures the provider to wrap a caller-supplied [`reqwest::Client`].
+    #[must_use]
+    pub fn with_client(mut self, client: reqwest::Client) -> Self {
+        self.client = ProviderClient::Custom(client);
+        self
+    }
+
+    /// Configures the provider to customize the owned [`reqwest::ClientBuilder`] (such as
+    /// redirect policy, root certificates, or timeouts).
+    #[must_use]
+    pub fn with_client_builder<F>(mut self, configure: F) -> Self
+    where
+        F: Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder + Send + Sync + 'static,
+    {
+        self.client = ProviderClient::Builder(Arc::new(configure));
+        self
     }
 }
 
 impl ServiceProvider for ResilienceServiceProvider {
     fn register(&self, app: &mut Registrar) {
         let cfg = self.http_config.clone();
+        let client_mode = self.client.clone();
         app.singleton(move |_| {
             let cfg = cfg.clone();
-            async move { ResilientHttpClient::new(cfg).map_err(laravel::Error::from) }
+            let client_mode = client_mode.clone();
+            async move {
+                let built = match client_mode {
+                    ProviderClient::Default => ResilientHttpClient::new(cfg),
+                    ProviderClient::Custom(client) => ResilientHttpClient::with_client(client, cfg),
+                    ProviderClient::Builder(configure) => {
+                        ResilientHttpClient::with_builder(cfg, |builder| configure(builder))
+                    }
+                };
+                built.map_err(laravel::Error::from)
+            }
         });
         app.singleton(|_| async { Ok(Arc::new(ResilienceRegistry::new())) });
     }
@@ -475,6 +672,35 @@ mod tests {
         (addr, hits)
     }
 
+    async fn spawn_delayed_header_server(
+        delay: Duration,
+    ) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                tokio::time::sleep(delay).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        (addr, hits)
+    }
+
     #[tokio::test]
     async fn retries_idempotent_get_on_503_then_succeeds() {
         let (addr, hits) = spawn_sequence_server(vec![
@@ -503,7 +729,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_retrying_non_idempotent_post_unless_opted_in() {
-        let (addr, hits) = spawn_sequence_server(vec![
+        let (addr1, hits1) = spawn_sequence_server(vec![
             "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
         ])
@@ -519,23 +745,29 @@ mod tests {
 
         let req = client
             .inner()
-            .post(format!("http://{addr}/charge"))
+            .post(format!("http://{addr1}/charge"))
             .body("1")
             .build()
             .unwrap();
         let resp = client.send(req).await.unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hits1.load(Ordering::SeqCst), 1);
 
-        // Explicit idempotency opt-in allows retry.
+        // Explicit idempotency opt-in allows retry on a separate 503 -> 200 sequence.
+        let (addr2, hits2) = spawn_sequence_server(vec![
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        ])
+        .await;
         let req2 = client
             .inner()
-            .post(format!("http://{addr}/charge"))
+            .post(format!("http://{addr2}/charge"))
             .body("1")
             .build()
             .unwrap();
         let resp2 = client.send_with_idempotency(req2, true).await.unwrap();
         assert_eq!(resp2.status(), reqwest::StatusCode::OK);
+        assert_eq!(hits2.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -568,5 +800,330 @@ mod tests {
             .unwrap();
         let err = client.send(req2).await.unwrap_err();
         assert!(matches!(err, HttpResilienceError::BreakerOpen));
+    }
+
+    #[tokio::test]
+    async fn rejects_zero_max_concurrency_and_max_below_base() {
+        let zero_concurrency = ResilientHttpClient::new(HttpRetryConfig {
+            max_concurrency: Some(0),
+            ..HttpRetryConfig::default()
+        });
+        assert!(matches!(
+            zero_concurrency,
+            Err(HttpResilienceError::InvalidPolicy(
+                InvalidPolicy::ZeroThreshold
+            ))
+        ));
+
+        let max_below_base = ResilientHttpClient::new(HttpRetryConfig {
+            base_delay_ms: 100,
+            max_delay_ms: 20,
+            ..HttpRetryConfig::default()
+        });
+        assert!(matches!(
+            max_below_base,
+            Err(HttpResilienceError::InvalidRetryPolicy(
+                RetryPolicyError::MaxBelowBase { .. }
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn budget_caps_slow_headers_and_refuses_oversized_retry_after() {
+        // 1. Slow server response headers cannot outlive budget_ms even when attempt_timeout_ms is huge.
+        let (slow_addr, slow_hits) = spawn_delayed_header_server(Duration::from_secs(2)).await;
+        let client = ResilientHttpClient::new(HttpRetryConfig {
+            max_attempts: 3,
+            budget_ms: Some(80),
+            attempt_timeout_ms: Some(10_000),
+            base_delay_ms: 5,
+            max_delay_ms: 20,
+            breaker_threshold: Some(1),
+            max_concurrency: Some(1),
+            ..HttpRetryConfig::default()
+        })
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let slow_req = client
+            .inner()
+            .get(format!("http://{slow_addr}/slow"))
+            .build()
+            .unwrap();
+        let err = client.send(slow_req).await.unwrap_err();
+        assert!(matches!(err, HttpResilienceError::Timeout));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
+        // Bulkhead slot must be released and breaker tripped on timeout.
+        assert!(client.bulkhead.as_ref().unwrap().try_acquire().is_some());
+        let blocked = client
+            .send(
+                client
+                    .inner()
+                    .get(format!("http://{slow_addr}/slow"))
+                    .build()
+                    .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(blocked, HttpResilienceError::BreakerOpen));
+
+        // 2. Oversized Retry-After cannot sleep past budget_ms; returns last 503 immediately.
+        let (ra_addr, ra_hits) = spawn_sequence_server(vec![
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        ])
+        .await;
+        let ra_client = ResilientHttpClient::new(HttpRetryConfig {
+            max_attempts: 3,
+            budget_ms: Some(100),
+            attempt_timeout_ms: Some(10_000),
+            base_delay_ms: 5,
+            max_delay_ms: 20,
+            max_retry_after_ms: 30_000,
+            ..HttpRetryConfig::default()
+        })
+        .unwrap();
+        let started_ra = std::time::Instant::now();
+        let ra_req = ra_client
+            .inner()
+            .get(format!("http://{ra_addr}/ra"))
+            .build()
+            .unwrap();
+        let resp = ra_client.send(ra_req).await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(started_ra.elapsed() < Duration::from_millis(500));
+        assert_eq!(ra_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Streaming / non-cloneable body is also bounded by budget_ms even when attempt_timeout_ms is None.
+        let (stream_addr, stream_hits) = spawn_delayed_header_server(Duration::from_secs(2)).await;
+        let stream_client = ResilientHttpClient::new(HttpRetryConfig {
+            max_attempts: 3,
+            budget_ms: Some(80),
+            attempt_timeout_ms: None,
+            max_concurrency: Some(1),
+            ..HttpRetryConfig::default()
+        })
+        .unwrap();
+        let stream_body = reqwest::Body::wrap("streaming-payload".to_owned());
+        let stream_req = stream_client
+            .inner()
+            .post(format!("http://{stream_addr}/stream"))
+            .body(stream_body)
+            .build()
+            .unwrap();
+        assert!(stream_req.try_clone().is_none());
+        let started_stream = std::time::Instant::now();
+        let stream_err = stream_client
+            .send_with_idempotency(stream_req, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(stream_err, HttpResilienceError::Timeout));
+        assert!(started_stream.elapsed() < Duration::from_millis(500));
+        assert_eq!(stream_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            stream_client
+                .bulkhead
+                .as_ref()
+                .unwrap()
+                .try_acquire()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn local_builder_and_redirect_errors_strip_secrets_and_do_not_trip_breaker() {
+        let (ok_addr, ok_hits) = spawn_sequence_server(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        ])
+        .await;
+
+        let mut default_headers = reqwest::header::HeaderMap::new();
+        default_headers.insert(
+            reqwest::header::HeaderName::from_static("x-api-key"),
+            reqwest::header::HeaderValue::from_static("super-secret-header-marker"),
+        );
+        let custom = reqwest::Client::builder()
+            .default_headers(default_headers)
+            .redirect(reqwest::redirect::Policy::limited(0))
+            .retry(reqwest::retry::never())
+            .build()
+            .unwrap();
+
+        let client = ResilientHttpClient::with_client(
+            custom,
+            HttpRetryConfig {
+                max_attempts: 3,
+                base_delay_ms: 5,
+                max_delay_ms: 20,
+                breaker_threshold: Some(1),
+                ..HttpRetryConfig::default()
+            },
+        )
+        .unwrap();
+
+        // Debug must omit underlying reqwest::Client and its default_headers.
+        let client_debug = format!("{client:?}");
+        assert!(!client_debug.contains("super-secret-header-marker"));
+
+        // Local bad-scheme error must strip credentials/query and must not retry or open breaker.
+        let bad_req = reqwest::Request::new(
+            reqwest::Method::GET,
+            reqwest::Url::parse("ftp://user:pass-secret@example.test/path?token=query-secret")
+                .unwrap(),
+        );
+        let err = client.send(bad_req).await.unwrap_err();
+        let err_display = format!("{err}");
+        let err_debug = format!("{err:?}");
+        assert!(!err_display.contains("pass-secret"));
+        assert!(!err_display.contains("query-secret"));
+        assert!(!err_debug.contains("pass-secret"));
+        assert!(!err_debug.contains("query-secret"));
+        assert_eq!(
+            client.breaker.as_ref().unwrap().state(),
+            neotales_resilience::BreakerState::Closed
+        );
+
+        // Redirect policy failure must strip URL and must not trip breaker either.
+        let (redir_addr, redir_hits) = spawn_sequence_server(vec![
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/secret?api_key=redir-secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ])
+        .await;
+        let redir_req = client
+            .inner()
+            .get(format!("http://{redir_addr}/start?token=start-secret"))
+            .build()
+            .unwrap();
+        let redir_err = client.send(redir_req).await.unwrap_err();
+        let redir_disp = format!("{redir_err}");
+        let redir_dbg = format!("{redir_err:?}");
+        assert!(!redir_disp.contains("start-secret"));
+        assert!(!redir_disp.contains("redir-secret"));
+        assert!(!redir_dbg.contains("start-secret"));
+        assert!(!redir_dbg.contains("redir-secret"));
+        assert_eq!(redir_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            client.breaker.as_ref().unwrap().state(),
+            neotales_resilience::BreakerState::Closed
+        );
+
+        // One-shot non-idempotent POST local builder error must also leave breaker Closed.
+        let one_shot_bad = reqwest::Request::new(
+            reqwest::Method::POST,
+            reqwest::Url::parse("ftp://user:one-shot-secret@example.test/post").unwrap(),
+        );
+        let one_shot_err = client.send(one_shot_bad).await.unwrap_err();
+        assert!(!format!("{one_shot_err:?}").contains("one-shot-secret"));
+        assert_eq!(
+            client.breaker.as_ref().unwrap().state(),
+            neotales_resilience::BreakerState::Closed
+        );
+
+        // Subsequent healthy request succeeds because local/redirect errors did not trip threshold 1.
+        let ok_req = client
+            .inner()
+            .get(format!("http://{ok_addr}/ok"))
+            .build()
+            .unwrap();
+        let resp = client.send(ok_req).await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(ok_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn discarded_retry_response_is_dropped_before_sleeping() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dropped_before_sleep = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&dropped_before_sleep);
+
+        tokio::spawn(async move {
+            // Attempt 1: send 503 headers with an unfinished body, then verify the client closes
+            // the connection before the 120ms backoff elapses.
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0_u8; 512];
+            let _ = sock1.read(&mut req_buf).await;
+            sock1
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4096\r\n\r\npart")
+                .await
+                .unwrap();
+            let started = std::time::Instant::now();
+            let mut eof_buf = [0_u8; 16];
+            let _ = tokio::time::timeout(Duration::from_millis(80), sock1.read(&mut eof_buf)).await;
+            if started.elapsed() < Duration::from_millis(80) {
+                flag.store(true, Ordering::SeqCst);
+            }
+            drop(sock1);
+
+            // Attempt 2: return 200 OK.
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let _ = sock2.read(&mut req_buf).await;
+            sock2
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            let _ = sock2.shutdown().await;
+        });
+
+        let client = ResilientHttpClient::new(HttpRetryConfig {
+            max_attempts: 2,
+            base_delay_ms: 120,
+            max_delay_ms: 120,
+            jittered: false,
+            redirect_limit: Some(0),
+            ..HttpRetryConfig::default()
+        })
+        .unwrap();
+
+        let req = client
+            .inner()
+            .get(format!("http://{addr}/drop-check"))
+            .build()
+            .unwrap();
+        let resp = client.send(req).await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(dropped_before_sleep.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn oversleep_after_wake_never_dispatches_late_attempt() {
+        let (addr, hits) = spawn_sequence_server(vec![
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        ])
+        .await;
+
+        let client = ResilientHttpClient::new(HttpRetryConfig {
+            max_attempts: 3,
+            budget_ms: Some(40),
+            base_delay_ms: 15,
+            max_delay_ms: 15,
+            jittered: false,
+            breaker_threshold: Some(1),
+            ..HttpRetryConfig::default()
+        })
+        .unwrap();
+
+        // Force a scheduler stall on the current-thread runtime while the retry sleep is pending so
+        // wake occurs after the 40ms budget expires.
+        let blocker = tokio::spawn(async {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(60));
+        });
+
+        let req = client
+            .inner()
+            .get(format!("http://{addr}/oversleep"))
+            .build()
+            .unwrap();
+        let err = client.send(req).await.unwrap_err();
+        blocker.await.unwrap();
+
+        assert!(matches!(err, HttpResilienceError::Timeout));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            client.breaker.as_ref().unwrap().state(),
+            neotales_resilience::BreakerState::Open
+        );
     }
 }
