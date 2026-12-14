@@ -199,7 +199,19 @@ impl std::error::Error for HttpResilienceError {
         match self {
             Self::InvalidRetryPolicy(err) => Some(err),
             Self::InvalidPolicy(err) => Some(err),
-            Self::Transport(err) => Some(err),
+            Self::Transport(err) => {
+                // Skip any nested reqwest::Error layers (for example https_only redirect
+                // rejections) because reqwest::Error::without_url only scrubs the outer layer.
+                let mut source = std::error::Error::source(err);
+                while let Some(inner) = source {
+                    if inner.is::<reqwest::Error>() {
+                        source = inner.source();
+                    } else {
+                        return Some(inner);
+                    }
+                }
+                None
+            }
             Self::BreakerOpen | Self::BulkheadFull | Self::Timeout => None,
         }
     }
@@ -1071,7 +1083,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn https_only_error_preserves_source_without_leaking_url_or_tripping_breaker() {
+    async fn https_only_and_nested_redirect_errors_never_leak_urls_across_source_or_laravel_error()
+    {
         ensure_rustls_provider();
         let https_only_client = ResilientHttpClient::with_builder(
             HttpRetryConfig {
@@ -1095,6 +1108,80 @@ mod tests {
         assert!(!format!("{https_err:?}").contains("nested-query"));
         assert_eq!(
             https_only_client.breaker.as_ref().unwrap().state(),
+            neotales_resilience::BreakerState::Closed
+        );
+
+        // Build a 2-level nested reqwest::Error (outer Redirect wrapping an inner reqwest::Error
+        // carrying URL credentials and query secrets) and verify Error::source() + laravel::Error
+        // formatting never expose the inner URL.
+        let inner_raw_err = https_only_client
+            .inner()
+            .execute(reqwest::Request::new(
+                reqwest::Method::GET,
+                reqwest::Url::parse(
+                    "http://nested-user:nested-secret@127.0.0.1/cb?token=nested-token",
+                )
+                .unwrap(),
+            ))
+            .await
+            .unwrap_err();
+        let nested_slot = std::sync::Mutex::new(Some(inner_raw_err));
+        let (redir_addr, _) = spawn_sequence_server(vec![
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/next?api_key=redir-token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ])
+        .await;
+        let nested_client = ResilientHttpClient::with_builder(
+            HttpRetryConfig {
+                max_attempts: 1,
+                breaker_threshold: Some(1),
+                ..HttpRetryConfig::default()
+            },
+            move |b| {
+                b.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                    if let Some(err) = nested_slot.lock().unwrap().take() {
+                        attempt.error(err)
+                    } else {
+                        attempt.stop()
+                    }
+                }))
+            },
+        )
+        .unwrap();
+
+        let req = nested_client
+            .inner()
+            .get(format!("http://{redir_addr}/start?token=outer-token"))
+            .build()
+            .unwrap();
+        let err = nested_client.send(req).await.unwrap_err();
+        let err_display = format!("{err}");
+        let err_debug = format!("{err:?}");
+        let mut chain_text = String::new();
+        let mut cursor: Option<&(dyn std::error::Error + 'static)> =
+            std::error::Error::source(&err);
+        while let Some(cause) = cursor {
+            use std::fmt::Write as _;
+            let _ = write!(chain_text, "|{cause}|{cause:?}");
+            cursor = cause.source();
+        }
+        let laravel_err = laravel::Error::from(err);
+        let laravel_alt = format!("{laravel_err:#}");
+        let laravel_dbg = format!("{laravel_err:?}");
+
+        for rendered in [
+            &err_display,
+            &err_debug,
+            &chain_text,
+            &laravel_alt,
+            &laravel_dbg,
+        ] {
+            assert!(!rendered.contains("nested-secret"), "leaked in: {rendered}");
+            assert!(!rendered.contains("nested-token"), "leaked in: {rendered}");
+            assert!(!rendered.contains("outer-token"), "leaked in: {rendered}");
+            assert!(!rendered.contains("redir-token"), "leaked in: {rendered}");
+        }
+        assert_eq!(
+            nested_client.breaker.as_ref().unwrap().state(),
             neotales_resilience::BreakerState::Closed
         );
     }
